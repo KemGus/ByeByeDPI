@@ -189,11 +189,18 @@ class TestService : Service() {
                 if (state.value.isStopping) {
                     throw CancellationException("Proxy test stopped")
                 }
-                val options = withContext(Dispatchers.IO) { loadSettings() }
+                var options = withContext(Dispatchers.IO) { loadSettings() }
                 settings = options
                 if (options.sites.isEmpty()) {
                     Toast.makeText(this@TestService, R.string.test_settings_domain_empty, Toast.LENGTH_LONG).show()
                     return@launch
+                }
+                val discoveredSites = withContext(Dispatchers.IO) {
+                    GoogleVideoUtils.augmentSites(options.sites, (options.requestTimeout * 1000).toInt().coerceAtMost(3000))
+                }
+                if (discoveredSites != options.sites) {
+                    options = options.copy(sites = discoveredSites)
+                    decide(DecisionKind.Run, "Using the GoogleVideo node chosen for this network", discoveredSites.first())
                 }
                 val network = withContext(Dispatchers.IO) { NetworkProfileUtils.currentNetwork(this@TestService) }
                 val book = withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService) }
