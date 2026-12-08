@@ -204,6 +204,11 @@ object ServiceManager {
         if (session != null || TestService.isRunning) return
         val running = NativeEngine.running(app)
         if (running == null) {
+            app.stopService(Intent(app, ByeDpiVpnService::class.java))
+            app.stopService(Intent(app, ByeDpiProxyService::class.java))
+            val notifications = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notifications.cancel(ByeDpiVpnService.FOREGROUND_SERVICE_ID)
+            notifications.cancel(ByeDpiProxyService.FOREGROUND_SERVICE_ID)
             if (appStatus.first != AppStatus.Halted) publish(appStatus.second, AppStatus.Halted, STOPPED_BROADCAST)
             return
         }
@@ -217,7 +222,7 @@ object ServiceManager {
         current.engine.onStopping = {
             if (session === current && !current.stopping) stop()
         }
-        current.job = scope.launch(start = CoroutineStart.LAZY) {
+        current.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var failed = false
             try {
                 current.engine.connect(launchService)
@@ -276,7 +281,6 @@ object ServiceManager {
                 }
             }
         }
-        current.job?.start()
     }
 
     /** Restart with the best known strategy when the physical network changes (in auto mode). */
