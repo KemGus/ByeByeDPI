@@ -20,6 +20,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apk", help="install this APK before benchmarking")
     ap.add_argument("--start", action="store_true", help="start proxy test service")
+    ap.add_argument("--stop", action="store_true", help="stop proxy test service")
     ap.add_argument("--wait", type=int, default=0, help="seconds to wait before extraction")
     ap.add_argument("--out", default="bench", help="output directory")
     args = ap.parse_args()
