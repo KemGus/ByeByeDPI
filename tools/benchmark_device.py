@@ -30,7 +30,13 @@ def main():
     print(f"device: {state}")
     if args.apk:
         print(adb("install", "-r", args.apk).strip())
+    run_after_ms = 0
     if args.start:
+        try:
+            prior = json.loads(run_as("decision_log.json") or "[]")
+            run_after_ms = max((int(item.get("time", 0)) for item in prior), default=0)
+        except Exception:
+            run_after_ms = 0
         r = adb("shell", "wm dismiss-keyguard", check=False)
         adb("shell", f"am start -n {PKG}/io.github.romanvht.byedpi.activities.BenchmarkActivity", check=False)
         print(r.strip() or "start requested")
@@ -66,9 +72,17 @@ def main():
             summary = {"strategies": len(results), "completed": len(completed), "stages": stages, "best_percent": best[0], "best_command": best[1]}
             if decisions_file.exists():
                 decisions = json.loads(decisions_file.read_text(encoding="utf-8"))
-                times = [item.get("time", 0) for item in decisions if item.get("time")]
+                current = [item for item in decisions if item.get("time", 0) > run_after_ms]
+                times = [item.get("time", 0) for item in current if item.get("time")]
                 if len(times) >= 2:
                     summary["decision_span_seconds"] = round((max(times) - min(times)) / 1000, 3)
+                result_times = [item.get("time", 0) for item in current if item.get("kind") == "Result"]
+                if len(result_times) >= 2:
+                    intervals = [b - a for a, b in zip(result_times, result_times[1:])]
+                    intervals.sort()
+                    summary["median_result_interval_seconds"] = round(intervals[len(intervals) // 2] / 1000, 3)
+                summary["decision_entries"] = len(current)
+                summary["results_in_run"] = len(result_times)
             (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
             print("summary:", json.dumps(summary))
         except Exception as exc:

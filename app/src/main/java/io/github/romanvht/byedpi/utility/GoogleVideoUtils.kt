@@ -18,7 +18,12 @@ object GoogleVideoUtils {
     fun augmentSites(sites: List<String>, timeoutMs: Int = 3000): List<String> {
         val host = discover(timeoutMs) ?: return sites
         val probe = "$host/generate_204"
-        return if (probe in sites) listOf(probe) + sites.filter { it != probe } else listOf(probe) + sites
+        return listOf(probe) + sites.filter { it != probe && !isCacheProbe(it) }
+    }
+
+    fun isCacheProbe(site: String): Boolean {
+        val host = site.removePrefix("https://").removePrefix("http://").substringBefore('/').lowercase()
+        return Regex("""(?:rr|r)\d+---sn-[a-z0-9-]+\.googlevideo\.com""").matches(host)
     }
 
     fun discover(timeoutMs: Int = 3000): String? {

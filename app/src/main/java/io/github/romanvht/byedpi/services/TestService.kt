@@ -33,6 +33,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class TestService : Service() {
 
@@ -237,8 +238,16 @@ class TestService : Service() {
                         "everything blocked plus ${StrategyPlanner.CANARY_SITES} open ones as a sanity check")
                 val fullOptions = options.copy(sites = usable)
                 val fullTested = mutableSetOf<String>()
+                val streamingProbes = mutableListOf<String>()
+                val streamingProbeAttempts = AtomicInteger(0)
 
-                suspend fun runStrategy(strategy: StrategyResult, index: Int, run: TestSettings, earlyDrop: Boolean = true) {
+                suspend fun runStrategy(
+                    strategy: StrategyResult,
+                    index: Int,
+                    run: TestSettings,
+                    earlyDrop: Boolean = true,
+                    validateStreaming: Boolean = false,
+                ) {
                     ensureActive()
                     currentStrategy = strategy
                     strategy.successCount = 0
@@ -250,7 +259,7 @@ class TestService : Service() {
                     val configuration = withContext(Dispatchers.IO) {
                         runCatching { testConfiguration(this@TestService, strategy.command, run.host, run.port) }
                     }.getOrNull()
-                    if (configuration == null || !checkStrategy(strategy, strategies, configuration, run, earlyDrop)) {
+                    if (configuration == null || !checkStrategy(strategy, strategies, configuration, run, earlyDrop, validateStreaming, streamingProbes, streamingProbeAttempts)) {
                         if (configuration == null || strategy.siteResults.isEmpty()) resetStrategyResult(strategy, run)
                     }
                     strategy.isCompleted = true
@@ -370,7 +379,7 @@ class TestService : Service() {
                         promotions.joinToString("\n") { "${it.successPercentage}% quick  ${it.command}" })
                     for (strategy in promotions) {
                         strategy.stage = "full"
-                        runStrategy(strategy, strategies.indexOf(strategy), fullOptions)
+                        runStrategy(strategy, strategies.indexOf(strategy), fullOptions, earlyDrop = false, validateStreaming = true)
                         settle(strategy, "full validation", full = true)
                         fullTested.add(strategy.command)
                         val validated = fullTested.mapNotNull { cmd -> strategies.firstOrNull { it.command == cmd } }
@@ -443,6 +452,9 @@ class TestService : Service() {
         configuration: Configuration,
         settings: TestSettings,
         earlyDrop: Boolean,
+        validateStreaming: Boolean = false,
+        streamingProbes: MutableList<String> = mutableListOf(),
+        streamingProbeAttempts: AtomicInteger = AtomicInteger(0),
     ): Boolean {
         return try {
             val current = startEngine(configuration)
@@ -457,9 +469,19 @@ class TestService : Service() {
                         "::", "[::]" -> "::1"
                         else -> configuration.host
                     }
+                    if (validateStreaming && streamingProbes.isEmpty() && streamingProbeAttempts.get() < 2) {
+                        streamingProbeAttempts.incrementAndGet()
+                        streamingProbes.addAll(withContext(Dispatchers.IO) {
+                            YouTubeMediaProbeUtils.discover(host, configuration.port, settings.requestTimeout.toInt() * 1000)
+                        })
+                    }
+                    val effectiveSettings = if (streamingProbes.isNotEmpty() && validateStreaming) {
+                        settings.copy(sites = streamingProbes + settings.sites)
+                    } else settings
+                    strategy.totalRequests = effectiveSettings.sites.size * effectiveSettings.requestsCount
                     SiteCheckUtils(host, configuration.port).checkSitesDetailedAsync(
-                        sites = settings.sites,
-                        requestsCount = settings.requestsCount,
+                        sites = effectiveSettings.sites,
+                        requestsCount = effectiveSettings.requestsCount,
                         requestTimeout = settings.requestTimeout,
                         concurrentRequests = settings.requestLimit,
                         fullLog = true,

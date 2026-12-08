@@ -55,4 +55,14 @@ class ProfileBookTest {
         assertEquals(setOf("a.com"), book.deadSites("n", now = 1000))
         assertEquals(emptySet<String>(), book.deadSites("n", now = ProfileBook.DEAD_TTL_MS + 1))
     }
+
+    @Test
+    fun legacyMeasurementsAreIgnoredAfterProbeSemanticsChange() {
+        val book = ProfileBook()
+        book.record("n", "n", "-s1", 80, 1)
+        val legacy = book.profiles.getValue("n").entries.getValue("-s1")
+        legacy.measurementVersion = ProfileBook.MEASUREMENT_VERSION - 1
+        assertEquals(emptyMap<String, Int>(), book.scores("n"))
+        assertNull(book.best("n"))
+    }
 }
