@@ -14,7 +14,7 @@ object StrategyMutator {
     private val ttl = Regex("""^-t(\d+)$""")
     private val fakeOffset = Regex("""^-f(-?\d+)$""")
     // Only combinations that already appear in the bundled strategy list, so a variation stays a valid command.
-    private val flagVariants = listOf("+s", "+sm", "+sh", "+se", "+h", "+hm")
+    private val flagVariants = listOf("+s", "+sm", "+se", "+h", "+hm", "+he")
     private val swappable = listOf('s', 'd')
 
     fun candidates(seed: String, count: Int, random: Random, exclude: Set<String> = emptySet()): List<String> {

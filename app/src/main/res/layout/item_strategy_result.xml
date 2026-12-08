@@ -18,6 +18,16 @@
         android:padding="12dp">
 
         <TextView
+            android:id="@+id/stageTextView"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:textColor="?attr/colorPrimary"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp" />
+
+        <TextView
             android:id="@+id/commandTextView"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -54,6 +64,16 @@
                 android:textSize="14sp"
                 android:textStyle="bold"/>
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/noteTextView"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:textSize="12sp"
+            android:visibility="gone" />
 
         <LinearLayout
             android:id="@+id/expandButton"

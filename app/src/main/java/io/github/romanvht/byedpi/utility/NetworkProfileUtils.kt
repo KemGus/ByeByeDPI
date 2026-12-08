@@ -51,13 +51,21 @@ object NetworkProfileUtils {
         if (manual.isNotEmpty()) return NetworkId("manual:$manual", manual)
 
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        // Our own VPN is the default network while running, so look at the real ones underneath.
-        @Suppress("DEPRECATION")
-        val transports = manager.allNetworks.mapNotNull { manager.getNetworkCapabilities(it) }
-            .filter {
+        // Prefer the network Android actually uses by default. Merely having Wi-Fi connected does
+        // not mean traffic is going over Wi-Fi, especially when cellular data is still active.
+        val active = manager.activeNetwork?.let { manager.getNetworkCapabilities(it) }
+            ?.takeIf {
                 it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             }
+        @Suppress("DEPRECATION")
+        val transports = listOfNotNull(active).ifEmpty {
+            manager.allNetworks.mapNotNull { manager.getNetworkCapabilities(it) }
+                .filter {
+                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }
+        }
 
         return when {
             transports.any { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) } -> wifi(context)

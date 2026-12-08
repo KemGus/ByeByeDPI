@@ -37,6 +37,10 @@ class ProfileBook(val profiles: MutableMap<String, NetworkProfile> = mutableMapO
 
     fun best(networkKey: String): String? = profiles[networkKey]?.best?.key
 
+    /** Commands that were fully measured here and produced nothing. */
+    fun fullZeroes(networkKey: String): Set<String> =
+        profiles[networkKey]?.entries?.filter { it.value.full && it.value.score == 0 }?.keys ?: emptySet()
+
     /** Commands that worked in a full measurement here, best first. */
     fun fullWinners(networkKey: String): List<String> =
         profiles[networkKey]?.entries?.filter { it.value.full && it.value.score > 0 }

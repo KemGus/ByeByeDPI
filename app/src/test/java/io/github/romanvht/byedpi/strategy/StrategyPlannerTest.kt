@@ -51,8 +51,8 @@ class StrategyPlannerTest {
     @Test
     fun promoteCountIsBounded() {
         assertEquals(3, StrategyPlanner.promoteCount(3))
-        assertEquals(5, StrategyPlanner.promoteCount(20))
-        assertEquals(12, StrategyPlanner.promoteCount(60))
+        assertEquals(4, StrategyPlanner.promoteCount(20))
+        assertEquals(7, StrategyPlanner.promoteCount(60))
     }
 
     @Test

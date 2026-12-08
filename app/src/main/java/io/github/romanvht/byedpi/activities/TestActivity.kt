@@ -233,9 +233,21 @@ class TestActivity : BaseActivity() {
         if (state.isRunning) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        val phaseLabel = when (state.phase) {
+            "baseline" -> getString(R.string.test_phase_baseline)
+            "quick" -> getString(R.string.test_phase_quick)
+            "adaptive" -> getString(R.string.test_phase_adaptive)
+            "full" -> getString(R.string.test_phase_full)
+            "finished" -> getString(R.string.test_phase_finished)
+            else -> ""
+        }
         progressTextView.text = when {
-            state.isRunning && state.currentStrategy > 0 -> getString(R.string.test_process, state.currentStrategy, state.strategies.size)
-            state.isRunning -> ""
+            state.isRunning -> listOfNotNull(
+                phaseLabel.ifEmpty { null },
+                if (state.currentStrategy > 0) getString(R.string.test_process, state.currentStrategy, state.strategies.size) else null,
+                state.status.ifEmpty { null },
+                state.bestCommand?.let { getString(R.string.test_best_now, state.bestPercentage) },
+            ).joinToString(" · ")
             state.failed || state.wasInterrupted -> getString(R.string.test_proxy_error)
             state.strategies.isNotEmpty() -> getString(R.string.test_complete)
             else -> ""

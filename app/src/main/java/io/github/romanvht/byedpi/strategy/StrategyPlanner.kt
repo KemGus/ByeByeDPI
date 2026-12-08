@@ -2,7 +2,8 @@ package io.github.romanvht.byedpi.strategy
 
 object StrategyPlanner {
     /** Sites to look at before a strategy with zero successes is abandoned. */
-    const val PROBE_SITES = 12
+    const val PROBE_SITES = 6
+    const val QUICK_SCREEN_SITES = 14
 
     /**
      * Known winners first (best score first), then commands never tried on this network in their
@@ -13,6 +14,10 @@ object StrategyPlanner {
         val (working, dead) = tested.partition { scores.getValue(it) > 0 }
         return working.sortedByDescending { scores.getValue(it) } + untested + dead
     }
+
+    /** Commands worth retesting now: known zeroes are noise unless the user explicitly asks for a full rerun. */
+    fun retestable(commands: List<String>, scores: Map<String, Int>): List<String> =
+        order(commands, scores).filter { (scores[it] ?: -1) != 0 }
 
     /** A strategy that got nothing through `PROBE_SITES` sites is not going to recover on the rest. */
     fun isHopeless(checked: Int, succeeded: Int): Boolean = checked >= PROBE_SITES && succeeded == 0
@@ -26,7 +31,7 @@ object StrategyPlanner {
         if (sites.size <= limit) sites else List(limit) { sites[it * sites.size / limit] }
 
     /** How many strategies get the full site list after a quick screen. */
-    fun promoteCount(total: Int): Int = maxOf(5, total / 5).coerceAtMost(total)
+    fun promoteCount(total: Int): Int = maxOf(4, total / 8).coerceIn(4, 8).coerceAtMost(total)
 
     /** Two measurements of the same strategy, rounded half up. */
     fun average(first: Int, second: Int): Int = (first + second + 1) / 2
@@ -44,6 +49,29 @@ object StrategyPlanner {
         val canaries = sample(all.filter { it in open && it !in dead }, CANARY_SITES).toSet()
         val picked = all.filter { it in blocked || it in canaries }
         return if (picked.size >= MIN_SITES) picked else all.filter { it !in dead }.ifEmpty { all }
+    }
+
+    /** User-visible services first; infrastructure and long-tail domains are still measured in full validation. */
+    fun priority(site: String): Int {
+        val host = site.removePrefix("https://").removePrefix("http://").substringBefore('/').lowercase()
+        return when {
+            "googlevideo" in host || "youtube" in host || "youtu.be" == host || "ytimg" in host || "ggpht" in host -> 5
+            "instagram" in host || "discord" in host -> 4
+            "facebook" in host || "fbcdn" in host || "x.com" == host || "twitter" in host || "telegram" in host -> 3
+            "rutracker" in host || "rutor" in host || "linkedin" in host -> 2
+            else -> 1
+        }
+    }
+
+    /** Small representative screen: important blocked services plus a couple of open canaries. */
+    fun quickSites(all: List<String>, open: Set<String>, dead: Set<String>, limit: Int = QUICK_SCREEN_SITES): List<String> {
+        val usable = informativeSites(all, open, dead)
+        val canaries = usable.filter { it in open }.take(2)
+        val positions = usable.withIndex().associate { it.value to it.index }
+        val blocked = usable.filter { it !in open }
+            .sortedWith(compareByDescending<String> { priority(it) }.thenBy { positions.getValue(it) })
+        val picked = (blocked.take((limit - canaries.size).coerceAtLeast(1)) + canaries).distinct()
+        return if (picked.isNotEmpty()) picked else usable.take(limit)
     }
 
     /** Sites that not a single one of enough measured strategies got through. */

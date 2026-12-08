@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Small adb harness for repeatable ByeByeDPI device benchmarks."""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+PKG = "io.github.romanvht.byedpi.dev"
+ADB = os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe")
+
+def adb(*args, check=True, capture=True):
+    cmd = [ADB, *args]
+    r = subprocess.run(cmd, text=True, capture_output=capture)
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}\n{r.stdout}\n{r.stderr}")
+    return r.stdout
+
+def run_as(path):
+    return adb("shell", f"run-as {PKG} cat files/{path} 2>/dev/null", check=False)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apk", help="install this APK before benchmarking")
+    ap.add_argument("--start", action="store_true", help="start proxy test service")
+    ap.add_argument("--wait", type=int, default=0, help="seconds to wait before extraction")
+    ap.add_argument("--out", default="bench", help="output directory")
+    args = ap.parse_args()
+
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    state = adb("shell", "getprop ro.product.model").strip()
+    print(f"device: {state}")
+    if args.apk:
+        print(adb("install", "-r", args.apk).strip())
+    if args.start:
+        r = adb("shell", "wm dismiss-keyguard", check=False)
+        adb("shell", f"am start -n {PKG}/io.github.romanvht.byedpi.activities.BenchmarkActivity", check=False)
+        print(r.strip() or "start requested")
+    started = time.time()
+    if args.wait:
+        time.sleep(args.wait)
+
+    meta = {
+        "started_epoch": started,
+        "elapsed_seconds": round(time.time() - started, 3),
+        "device": state,
+        "network": adb("shell", "dumpsys connectivity | sed -n '1,35p'", check=False),
+    }
+    (out / "device_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    for name in ["decision_log.json", "network_profiles.json", "proxy_test_results.json", "domain_lists.json"]:
+        text = run_as(name)
+        if text.strip():
+            (out / name).write_text(text, encoding="utf-8")
+            print(f"extracted {name}: {len(text)} bytes")
+        else:
+            print(f"missing {name}")
+    results_file = out / "proxy_test_results.json"
+    decisions_file = out / "decision_log.json"
+    if results_file.exists():
+        try:
+            results = json.loads(results_file.read_text(encoding="utf-8"))
+            completed = [item for item in results if item.get("isCompleted")]
+            stages = {}
+            for item in completed:
+                stages[item.get("stage", "?")] = stages.get(item.get("stage", "?"), 0) + 1
+            scored = [(item.get("successCount", 0) * 100 // max(item.get("totalRequests", 1), 1), item.get("command", "")) for item in completed]
+            best = max(scored, key=lambda item: item[0]) if scored else (0, "")
+            summary = {"strategies": len(results), "completed": len(completed), "stages": stages, "best_percent": best[0], "best_command": best[1]}
+            if decisions_file.exists():
+                decisions = json.loads(decisions_file.read_text(encoding="utf-8"))
+                times = [item.get("time", 0) for item in decisions if item.get("time")]
+                if len(times) >= 2:
+                    summary["decision_span_seconds"] = round((max(times) - min(times)) / 1000, 3)
+            (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            print("summary:", json.dumps(summary))
+        except Exception as exc:
+            print(f"could not summarize results: {exc}")
+    print(f"output: {out.resolve()}")
+
+if __name__ == "__main__":
+    sys.exit(main())

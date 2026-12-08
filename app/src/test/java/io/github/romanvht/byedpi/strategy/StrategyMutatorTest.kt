@@ -69,7 +69,7 @@ class StrategyMutatorTest {
 
     @Test
     fun onlyKnownFlagCombinationsAreProduced() {
-        val known = setOf("+s", "+sm", "+sh", "+se", "+h", "+hm")
+        val known = setOf("+s", "+sm", "+se", "+h", "+hm", "+he")
         repeat(200) { round ->
             val mutated = StrategyMutator.mutate("-s20+s", Random(round)) ?: return@repeat
             val flags = "+" + mutated.substringAfter("+", "")

@@ -9,4 +9,8 @@ data class TestState(
     val strategies: List<StrategyResult> = emptyList(),
     val failed: Boolean = false,
     val wasInterrupted: Boolean = false,
+    val phase: String = "idle",
+    val status: String = "",
+    val bestCommand: String? = null,
+    val bestPercentage: Int = 0,
 )

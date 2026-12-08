@@ -19,6 +19,26 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
+enum class ProbeOutcome {
+    SUCCESS,
+    PARTIAL,
+    EMPTY,
+    TRUNCATED,
+    HTTP_ERROR,
+    CONNECT_ERROR,
+    TIMEOUT,
+    INVALID_URL,
+}
+
+data class SiteProbe(
+    val site: String,
+    val successCount: Int,
+    val totalCount: Int,
+    val outcome: ProbeOutcome,
+    val latencyMs: Long,
+    val bytesRead: Long,
+)
+
 /** Checks sites through a local SOCKS proxy, or directly when `proxyIp` is null. */
 class SiteCheckUtils(
     private val proxyIp: String?,
@@ -32,18 +52,29 @@ class SiteCheckUtils(
         concurrentRequests: Int = 20,
         fullLog: Boolean,
         onSiteChecked: (suspend (String, Int, Int) -> Unit)? = null
-    ): List<Pair<String, Int>> {
+    ): List<Pair<String, Int>> = checkSitesDetailedAsync(
+        sites, requestsCount, requestTimeout, concurrentRequests, fullLog
+    ) { probe ->
+        if (fullLog) onSiteChecked?.invoke(probe.site, probe.successCount, probe.totalCount)
+    }.map { it.site to it.successCount }
+
+    suspend fun checkSitesDetailedAsync(
+        sites: List<String>,
+        requestsCount: Int,
+        requestTimeout: Long,
+        concurrentRequests: Int = 20,
+        fullLog: Boolean,
+        onSiteChecked: (suspend (SiteProbe) -> Unit)? = null
+    ): List<SiteProbe> {
         val semaphore = Semaphore(concurrentRequests)
         return withContext(Dispatchers.IO) {
             sites.map { site ->
                 async {
                     semaphore.withPermit {
-                        val successCount = checkSiteAccess(site, requestsCount, requestTimeout)
+                        val probe = checkSiteAccess(site, requestsCount, requestTimeout)
                         coroutineContext.ensureActive()
-                        if (fullLog) {
-                            onSiteChecked?.invoke(site, successCount, requestsCount)
-                        }
-                        site to successCount
+                        if (fullLog) onSiteChecked?.invoke(probe)
+                        probe
                     }
                 }
             }.awaitAll()
@@ -54,51 +85,72 @@ class SiteCheckUtils(
         site: String,
         requestsCount: Int,
         timeout: Long
-    ): Int = withContext(Dispatchers.IO) {
-        var responseCount = 0
-
+    ): SiteProbe = withContext(Dispatchers.IO) {
         val formattedUrl = if (site.startsWith("http://") || site.startsWith("https://")) site
         else "https://$site"
 
         val url = try {
             URL(formattedUrl)
         } catch (_: Exception) {
-            Log.e("SiteChecker", "Invalid URL: $formattedUrl")
-            return@withContext 0
+            Log.e(TAG, "Invalid URL: $formattedUrl")
+            return@withContext SiteProbe(site, 0, requestsCount, ProbeOutcome.INVALID_URL, 0, 0)
         }
 
         val proxy = if (proxyIp == null) Proxy.NO_PROXY else Proxy(Proxy.Type.SOCKS, InetSocketAddress(proxyIp, proxyPort))
+        val attempts = mutableListOf<Attempt>()
 
-        repeat(requestsCount) { attempt ->
+        repeat(requestsCount) {
             coroutineContext.ensureActive()
-            Log.i("SiteChecker", "Attempt ${attempt + 1}/$requestsCount for $site")
-
             val active = AtomicReference<HttpURLConnection?>()
             // Blocking socket calls (DNS above all, which ignores timeouts and disconnect()) can hang for
             // minutes when the network drops. Run them outside this coroutine so cancelling or timing out
             // returns at once instead of waiting for the stuck thread; that thread just finishes on its own.
-            val request = detachedScope.async { request(site, url, proxy, timeout, active) }
-            val ok = try {
-                withTimeoutOrNull(timeout * 1000 * 3) { request.await() } ?: run {
-                    Log.w("SiteChecker", "Gave up on $site after ${timeout * 3}s")
-                    false
-                }
+            val request = detachedScope.async { request(url, proxy, timeout, active) }
+            val attempt = try {
+                withTimeoutOrNull(timeout * 1000 * 3) { request.await() }
+                    ?: Attempt(false, ProbeOutcome.TIMEOUT, timeout * 3000, 0)
             } finally {
                 request.cancel()
                 active.get()?.disconnect()
             }
-            if (ok) responseCount++
+            attempts += attempt
         }
-        responseCount
+
+        val successCount = attempts.count { it.success }
+        val outcome = when {
+            successCount == requestsCount -> ProbeOutcome.SUCCESS
+            successCount > 0 -> ProbeOutcome.PARTIAL
+            else -> attempts.firstOrNull()?.outcome ?: ProbeOutcome.CONNECT_ERROR
+        }
+        SiteProbe(
+            site = site,
+            successCount = successCount,
+            totalCount = requestsCount,
+            outcome = outcome,
+            latencyMs = attempts.filter { it.success }.map { it.latencyMs }.minOrNull()
+                ?: attempts.maxOfOrNull { it.latencyMs } ?: 0,
+            bytesRead = attempts.maxOfOrNull { it.bytesRead } ?: 0,
+        )
     }
 
+    private data class Attempt(
+        val success: Boolean,
+        val outcome: ProbeOutcome,
+        val latencyMs: Long,
+        val bytesRead: Long,
+    )
+
     private fun request(
-        site: String,
         url: URL,
         proxy: Proxy,
         timeout: Long,
         active: AtomicReference<HttpURLConnection?>,
-    ): Boolean {
+    ): Attempt {
+        val started = System.nanoTime()
+        var actualLength = 0L
+        var responseCode = -1
+        var declaredLength = -1L
+        var streamFailed = false
         try {
             val connection = url.openConnection(proxy) as HttpURLConnection
             active.set(connection)
@@ -106,22 +158,26 @@ class SiteCheckUtils(
             connection.readTimeout = (timeout * 1000).toInt()
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("Connection", "close")
+            connection.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
+            )
 
-            val responseCode = connection.responseCode
-            val declaredLength = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            responseCode = connection.responseCode
+            declaredLength = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
                 connection.contentLengthLong
             } else {
                 connection.contentLength.toLong()
             }
 
-            var actualLength = 0L
             try {
                 val inputStream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
                 if (inputStream != null) {
                     val buffer = ByteArray(8192)
-                    val limit = if (declaredLength > 0) declaredLength else 1024L * 1024
-                    while (actualLength < limit) {
-                        val remaining = limit - actualLength
+                    // Thirty-two KiB is enough to distinguish a working stream from the common
+                    // 16-20 KiB cutoff without downloading megabytes for every candidate strategy.
+                    while (actualLength < READ_LIMIT) {
+                        val remaining = READ_LIMIT - actualLength
                         val toRead = if (remaining > buffer.size) buffer.size else remaining.toInt()
                         val bytesRead = inputStream.read(buffer, 0, toRead)
                         if (bytesRead == -1) break
@@ -129,25 +185,42 @@ class SiteCheckUtils(
                     }
                 }
             } catch (_: IOException) {
-                // Stream reading failed
-            }
-
-            return if (declaredLength <= 0L || actualLength >= declaredLength) {
-                Log.i("SiteChecker", "Response for $site: $responseCode, Declared: $declaredLength, Actual: $actualLength")
-                true
-            } else {
-                Log.w("SiteChecker", "Block detected for $site, Declared: $declaredLength, Actual: $actualLength")
-                false
+                streamFailed = true
             }
         } catch (e: Exception) {
-            Log.e("SiteChecker", "Error accessing $site: ${e.message}")
-            return false
+            Log.d(TAG, "Error accessing $url: ${e.message}")
+            return Attempt(false, ProbeOutcome.CONNECT_ERROR, elapsedMs(started), actualLength)
         } finally {
             active.get()?.disconnect()
         }
+
+        val latency = elapsedMs(started)
+        if (responseCode !in 200..399) {
+            return Attempt(false, ProbeOutcome.HTTP_ERROR, latency, actualLength)
+        }
+        if (responseCode == HttpURLConnection.HTTP_NO_CONTENT || responseCode == HttpURLConnection.HTTP_NOT_MODIFIED || declaredLength == 0L) {
+            return Attempt(true, ProbeOutcome.SUCCESS, latency, actualLength)
+        }
+        if (actualLength == 0L) {
+            return Attempt(false, ProbeOutcome.EMPTY, latency, actualLength)
+        }
+        val enough = when {
+            actualLength >= READ_LIMIT -> true
+            declaredLength > 0 -> actualLength >= declaredLength
+            else -> !streamFailed
+        }
+        return if (enough && !streamFailed) {
+            Attempt(true, ProbeOutcome.SUCCESS, latency, actualLength)
+        } else {
+            Attempt(false, ProbeOutcome.TRUNCATED, latency, actualLength)
+        }
     }
 
+    private fun elapsedMs(started: Long): Long = (System.nanoTime() - started) / 1_000_000
+
     private companion object {
+        private const val TAG = "SiteChecker"
+        private const val READ_LIMIT = 32L * 1024
         val detachedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

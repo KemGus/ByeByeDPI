@@ -69,13 +69,6 @@
         android:defaultValue="false"
         app:iconSpaceReserved="false" />
 
-    <SwitchPreference
-        android:key="byedpi_proxytest_compare"
-        android:title="@string/test_compare"
-        android:summary="@string/test_compare_summary"
-        android:defaultValue="false"
-        app:iconSpaceReserved="false" />
-
     <ListPreference
         android:key="byedpi_network_apply"
         android:title="@string/network_apply"

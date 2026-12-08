@@ -110,6 +110,22 @@
             android:foregroundServiceType="dataSync"
             android:exported="false" />
 
+        <activity
+            android:name=".activities.BenchmarkActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="true" />
+
+        <receiver
+            android:name=".receiver.BenchmarkReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="io.github.romanvht.byedpi.DEBUG_START_TEST" />
+                <action android:name="io.github.romanvht.byedpi.DEBUG_STOP_TEST" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".services.QuickTileService"
             android:icon="@drawable/ic_notification"

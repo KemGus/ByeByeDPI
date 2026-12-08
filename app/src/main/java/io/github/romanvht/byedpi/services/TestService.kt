@@ -198,14 +198,14 @@ class TestService : Service() {
                 val network = withContext(Dispatchers.IO) { NetworkProfileUtils.currentNetwork(this@TestService) }
                 val book = withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService) }
                 val known = book.scores(network.key)
-                val knownWinners = book.fullWinners(network.key).toSet()
                 val knownDead = book.deadSites(network.key, System.currentTimeMillis())
-                val commands = StrategyPlanner.order(options.commands, known)
+                val ordered = StrategyPlanner.order(options.commands, known)
+                val fullZeroes = book.fullZeroes(network.key)
+                val commands = ordered.filter { it !in fullZeroes }
                 val proven = commands.count { (known[it] ?: 0) > 0 }
-                val dead = commands.count { known[it] == 0 }
                 decide(DecisionKind.Run, "Test started on ${network.label}",
                     "${commands.size} strategies, network id ${network.key}, ${known.size} already scored here")
-                decide(DecisionKind.Order, "Order: $proven proven first, ${commands.size - proven - dead} new, $dead known-dead last",
+                decide(DecisionKind.Order, "Order: $proven proven first, ${commands.size - proven} untested or uncertain, ${fullZeroes.size} known-zero skipped",
                     commands.take(3).mapIndexed { i, c -> "${i + 1}. ${known[c]?.let { "$it%" } ?: "new"}  $c" }.joinToString("\n"))
                 strategies.addAll(commands.map { StrategyResult(command = it) })
                 prepared = true
@@ -213,6 +213,7 @@ class TestService : Service() {
                 publish(strategies, 0)
                 ServiceManager.waitStop()
 
+                mutableState.value = state.value.copy(phase = "baseline", status = "Measuring direct access")
                 // Sites that already load without any bypass, or that nothing ever got through, say nothing
                 // about which strategy is best. Measure them once, then leave them out of the comparison.
                 val direct = SiteCheckUtils(null, 0).checkSitesAsync(
@@ -227,19 +228,23 @@ class TestService : Service() {
                 decide(DecisionKind.Run, "Without any bypass ${open.size} of ${options.sites.size} sites already load",
                     "${knownDead.size} sites are known to be unreachable here. Comparing on ${usable.size} sites: " +
                         "everything blocked plus ${StrategyPlanner.CANARY_SITES} open ones as a sanity check")
-                var fullOptions = options.copy(sites = usable)
+                val fullOptions = options.copy(sites = usable)
                 val fullTested = mutableSetOf<String>()
 
                 suspend fun runStrategy(strategy: StrategyResult, index: Int, run: TestSettings, earlyDrop: Boolean = true) {
                     ensureActive()
                     currentStrategy = strategy
+                    strategy.successCount = 0
+                    strategy.currentProgress = 0
+                    strategy.siteResults.clear()
+                    strategy.isCompleted = false
                     strategy.totalRequests = run.sites.size * run.requestsCount
                     publish(strategies, index + 1)
                     val configuration = withContext(Dispatchers.IO) {
                         runCatching { testConfiguration(this@TestService, strategy.command, run.host, run.port) }
                     }.getOrNull()
                     if (configuration == null || !checkStrategy(strategy, strategies, configuration, run, earlyDrop)) {
-                        resetStrategyResult(strategy, run)
+                        if (configuration == null || strategy.siteResults.isEmpty()) resetStrategyResult(strategy, run)
                     }
                     strategy.isCompleted = true
                     publish(strategies)
@@ -273,76 +278,41 @@ class TestService : Service() {
                     settle(strategy, "average of $firstPercent% and $secondPercent%")
                 }
 
-                // Benchmark: first measure the way the original app does (every strategy, every site, list
-                // order, no shortcuts), then the new way, so the log shows real before/after numbers.
-                val compare = getPreferences().getBoolean("byedpi_proxytest_compare", false)
-                var legacyScores = emptyMap<String, Int>()
-                var legacyMs = 0L
-                if (compare) {
-                    decide(DecisionKind.Run, "Benchmark: original method first", "All ${options.commands.size} strategies on all ${options.sites.size} sites, no shortcuts")
-                    val started = System.currentTimeMillis()
-                    val legacy = options.commands.map { StrategyResult(command = it) }
-                    strategies.clear()
-                    strategies.addAll(legacy)
-                    for ((index, strategy) in legacy.withIndex()) runStrategy(strategy, index, options, earlyDrop = false)
-                    legacyMs = System.currentTimeMillis() - started
-                    legacyScores = legacy.associate { it.command to it.successPercentage }
-                    decide(DecisionKind.Result, "Original method: best ${legacyScores.values.maxOrNull() ?: 0}% in ${legacyMs / 1000}s",
-                        legacyScores.maxByOrNull { it.value }?.key.orEmpty())
-                    strategies.clear()
-                    strategies.addAll(commands.map { StrategyResult(command = it) })
-                    publish(strategies, 0)
-                }
-                val smartStarted = System.currentTimeMillis()
+                val quickSites = StrategyPlanner.quickSites(options.sites, open, knownDead)
+                val quickOptions = options.copy(sites = quickSites, requestsCount = 1, requestTimeout = minOf(options.requestTimeout, 3))
+                mutableState.value = state.value.copy(phase = "quick", status = "Quick screen on ${quickSites.size} high-value sites")
+                decide(DecisionKind.Run, "Quick screen: ${quickSites.size} high-value sites",
+                    "Known-zero full results are skipped. Only strategies that get something through here receive the full ${usable.size}-site validation.")
 
-                // Fast path: on a known network, re-check the earlier winners first. If one still holds up,
-                // there is no reason to sit through every other strategy again.
-                val winners = commands.filter { it in knownWinners }.take(QUICK_WINNERS)
-                for (command in winners) {
-                    val strategy = strategies.first { it.command == command }
-                    runStrategy(strategy, strategies.indexOf(strategy), fullOptions)
-                    settle(strategy, "re-check of an earlier winner")
-                    fullTested.add(command)
-                }
-                val holding = winners.map { cmd -> strategies.first { it.command == cmd } }.filter {
-                    val before = known[it.command] ?: 0
-                    it.successPercentage >= GOOD_ENOUGH && it.successPercentage * 100 >= before * HOLD_PERCENT
-                }.maxByOrNull { it.successPercentage }
-                val fastDone = holding != null && !compare
-                if (fastDone) {
-                    decide(DecisionKind.Stop, "Earlier winner still works (${holding!!.successPercentage}%)",
-                        "Skipping the other ${strategies.size - winners.size} strategies. Turn on the benchmark in test settings to force a full run.")
-                    strategies.retainAll { it.command in fullTested }
-                    publish(strategies)
-                    saveResults(strategies)
-                } else {
-                    if (winners.isNotEmpty()) decide(DecisionKind.Order, "Earlier winners got worse here, testing everything")
-                    for ((index, strategy) in strategies.toList().withIndex()) {
-                        if (strategy.command in fullTested) continue
-                        runStrategy(strategy, index, fullOptions)
-                        settle(strategy, "")
-                        fullTested.add(strategy.command)
-                    }
+                val quickTested = mutableSetOf<String>()
+                for ((index, strategy) in strategies.toList().withIndex()) {
+                    strategy.stage = "quick"
+                    runStrategy(strategy, index, quickOptions)
+                    settle(strategy, "quick screen", full = false)
+                    quickTested.add(strategy.command)
                 }
 
-                fun fullScores() = strategies.filter { it.command in fullTested }.associate { it.command to it.successPercentage }
+                fun quickScores() = strategies.filter { it.command in quickTested || it.stage == "adaptive" }
+                    .associate { it.command to it.successPercentage }
 
-                if (!fastDone && getPreferences().getBoolean("byedpi_proxytest_adaptive", false)) {
-                    val tested = strategies.map { it.command }.toMutableSet()
-                    var best = fullScores().values.maxOrNull() ?: 0
-                    for (round in 1..ADAPTIVE_ROUNDS) {
+                if (getPreferences().getBoolean("byedpi_proxytest_adaptive", false)) {
+                    mutableState.value = state.value.copy(phase = "adaptive", status = "Improving quick-screen winners")
+                    var best = quickScores().values.maxOrNull() ?: 0
+                    for (round in 1..2) {
                         if (best >= 100) break
-                        val scores = fullScores()
-                        var seeds = StrategyPlanner.seeds(scores, ADAPTIVE_SEEDS)
+                        val scores = quickScores()
+                        var seeds = StrategyPlanner.seeds(scores, 2)
                         if (seeds.isEmpty()) {
                             seeds = listOfNotNull(withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService).best(network.key) })
-                            if (seeds.isNotEmpty()) decide(DecisionKind.Seed, "Round $round: nothing worked this run", "Falling back to the saved best for ${network.label}")
+                            if (seeds.isEmpty()) break
+                            decide(DecisionKind.Seed, "Round $round: nothing worked in the screen", "Falling back to the saved best for ${network.label}")
                         } else {
-                            decide(DecisionKind.Seed, "Round $round: improving the top ${seeds.size}",
+                            decide(DecisionKind.Seed, "Round $round: improving the quick-screen leaders",
                                 seeds.joinToString("\n") { "${scores[it]}%  $it" })
                         }
+                        val excluded = strategies.map { it.command }.toMutableSet()
                         val generated = seeds.flatMap { seed ->
-                            StrategyMutator.candidates(seed, ADAPTIVE_CANDIDATES, kotlin.random.Random, tested).map { seed to it }
+                            StrategyMutator.candidates(seed, 3, kotlin.random.Random(round + seed.hashCode()), excluded).map { seed to it }
                         }.distinctBy { it.second }
                         if (generated.isEmpty()) {
                             decide(DecisionKind.Stop, "Round $round: no new variations left", "Every nearby variation was already tested")
@@ -350,50 +320,74 @@ class TestService : Service() {
                         }
                         var improved = false
                         for ((seed, command) in generated) {
-                            tested.add(command)
+                            excluded.add(command)
                             val parent = scores[seed] ?: known[seed] ?: 0
                             decide(DecisionKind.Try, "Trying a variation of a $parent% strategy", "${StrategyMutator.describe(seed, command)}\n$command")
-                            val strategy = StrategyResult(command = command)
+                            val strategy = StrategyResult(command = command, stage = "adaptive")
                             strategies.add(strategy)
-                            runStrategy(strategy, strategies.lastIndex, fullOptions)
-                            fullTested.add(command)
-                            fun verdict(score: Int) = when {
+                            runStrategy(strategy, strategies.lastIndex, quickOptions)
+                            quickTested.add(command)
+                            val score = strategy.successPercentage
+                            val verdict = when {
                                 score > best -> "improved best $best% -> $score%"
                                 score > parent -> "better than parent ($parent% -> $score%)"
                                 score == 0 -> "failed"
                                 else -> "no gain ($parent% -> $score%)"
                             }
-                            var score = strategy.successPercentage
-                            if (score > best) {
-                                confirm(strategy)
-                                score = strategy.successPercentage
-                                decide(DecisionKind.Result, verdict(score), command)
-                            } else {
-                                settle(strategy, verdict(score))
-                            }
-                            strategy.note = listOfNotNull("generated from $seed: ${verdict(score)}", strategy.note).joinToString("; ")
-                            publish(strategies)
-                            saveResults(strategies)
+                            strategy.note = "generated from $seed: $verdict"
+                            settle(strategy, verdict, full = false)
                             if (score > best) {
                                 best = score
                                 improved = true
                             }
                         }
                         if (!improved) {
-                            decide(DecisionKind.Stop, "Round $round found nothing better than $best%", "Stopping the search")
+                            decide(DecisionKind.Stop, "Round $round found nothing better than $best%", "Moving to full validation")
                             break
                         }
                     }
-                    if (best >= 100) decide(DecisionKind.Stop, "Reached 100%", "Nothing left to improve")
                 }
-                if (compare) {
-                    val smartMs = System.currentTimeMillis() - smartStarted
-                    val pick = fullScores().maxByOrNull { it.value }?.key
-                    val pickLegacy = pick?.let { legacyScores[it] }
-                    val legacyBest = legacyScores.values.maxOrNull() ?: 0
-                    decide(DecisionKind.Run, "Benchmark: original ${legacyMs / 1000}s vs new ${smartMs / 1000}s",
-                        "New method's pick scored ${pickLegacy ?: "?"}% in the original full test; the original's best was $legacyBest%.\n$pick")
+
+                val ranked = strategies.filter { it.isCompleted && it.successPercentage > 0 && (it.command in quickTested || it.stage == "adaptive") }
+                    .sortedWith(compareByDescending<StrategyResult> { it.successPercentage }.thenByDescending { it.successCount })
+                val savedWinner = book.fullWinners(network.key).firstOrNull()
+                    ?.let { command -> strategies.firstOrNull { it.command == command } }
+                val promotions = (ranked + listOfNotNull(savedWinner))
+                    .distinctBy { it.command }
+                    .take(StrategyPlanner.promoteCount(commands.size))
+                if (promotions.isEmpty()) {
+                    decide(DecisionKind.Stop, "No strategy passed the quick screen", "Full validation would only repeat zeroes on more sites")
+                } else {
+                    mutableState.value = state.value.copy(phase = "full", status = "Full validation of ${promotions.size} finalists")
+                    decide(DecisionKind.Order, "Full validation: ${promotions.size} finalists",
+                        promotions.joinToString("\n") { "${it.successPercentage}% quick  ${it.command}" })
+                    for (strategy in promotions) {
+                        strategy.stage = "full"
+                        runStrategy(strategy, strategies.indexOf(strategy), fullOptions)
+                        settle(strategy, "full validation", full = true)
+                        fullTested.add(strategy.command)
+                        val validated = fullTested.mapNotNull { cmd -> strategies.firstOrNull { it.command == cmd } }
+                        mutableState.value = state.value.copy(
+                            bestCommand = validated.maxByOrNull { it.successPercentage }?.command,
+                            bestPercentage = validated.maxOfOrNull { it.successPercentage } ?: 0,
+                        )
+                        if (strategy.successPercentage >= 100) {
+                            decide(DecisionKind.Stop, "Reached 100% in full validation", strategy.command)
+                            break
+                        }
+                    }
                 }
+
+                val fullSiteResults = strategies.filter { it.command in fullTested }
+                    .map { strategy -> strategy.siteResults.associate { it.site to it.successCount } }
+                val deadNow = StrategyPlanner.deadSites(fullSiteResults)
+                if (deadNow.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { NetworkProfileUtils.markDead(this@TestService, network, deadNow) }
+                    decide(DecisionKind.Skip, "Ignoring ${deadNow.size} sites nothing could reach", deadNow.sorted().joinToString("\n"))
+                }
+
+                fun fullScores() = strategies.filter { it.command in fullTested }.associate { it.command to it.successPercentage }
+                mutableState.value = state.value.copy(phase = "finished", status = "Finished")
                 decide(DecisionKind.Run, "Test finished", "Best result: ${fullScores().values.maxOrNull() ?: strategies.maxOfOrNull { it.successPercentage } ?: 0}%")
             } catch (e: CancellationException) {
                 throw e
@@ -456,17 +450,24 @@ class TestService : Service() {
                         "::", "[::]" -> "::1"
                         else -> configuration.host
                     }
-                    SiteCheckUtils(host, configuration.port).checkSitesAsync(
+                    SiteCheckUtils(host, configuration.port).checkSitesDetailedAsync(
                         sites = settings.sites,
                         requestsCount = settings.requestsCount,
                         requestTimeout = settings.requestTimeout,
                         concurrentRequests = settings.requestLimit,
                         fullLog = true,
-                        onSiteChecked = { site, successCount, countRequests ->
+                        onSiteChecked = { probe ->
                             withContext(Dispatchers.Main.immediate) {
-                                strategy.currentProgress += countRequests
-                                strategy.successCount += successCount
-                                strategy.siteResults.add(SiteResult(site, successCount, countRequests))
+                                strategy.currentProgress += probe.totalCount
+                                strategy.successCount += probe.successCount
+                                strategy.siteResults.add(SiteResult(
+                                    probe.site,
+                                    probe.successCount,
+                                    probe.totalCount,
+                                    probe.outcome.name,
+                                    probe.latencyMs,
+                                    probe.bytesRead,
+                                ))
                                 publish(strategies)
                                 checked++
                                 if (earlyDrop && StrategyPlanner.isHopeless(checked, strategy.successCount) && hopeless.complete(false)) {

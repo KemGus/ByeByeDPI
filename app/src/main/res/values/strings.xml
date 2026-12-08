@@ -270,4 +270,14 @@
     <string name="kind_switch">Смена</string>
     <string name="test_compare">Сравнить с исходным методом</string>
     <string name="test_compare_summary">Сначала полный тест как раньше, затем новый; в журнале будет время и результат обоих. Примерно вдвое дольше</string>
+    <string name="test_phase_baseline">Прямая проверка</string>
+    <string name="test_phase_quick">Быстрый отбор</string>
+    <string name="test_phase_adaptive">Поиск вариаций</string>
+    <string name="test_phase_full">Полная проверка финалистов</string>
+    <string name="test_phase_finished">Готово</string>
+    <string name="test_best_now">лучший: %1$d%%</string>
+    <string name="test_stage_quick">Быстрый отбор</string>
+    <string name="test_stage_adaptive">Вариация</string>
+    <string name="test_stage_full">Полная проверка</string>
+    <string name="test_stage_queued">В очереди</string>
 </resources>

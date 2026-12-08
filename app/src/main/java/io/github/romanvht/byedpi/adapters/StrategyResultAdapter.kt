@@ -27,10 +27,12 @@ class StrategyResultAdapter(
     private val strategies = mutableListOf<StrategyResult>()
 
     class StrategyViewHolder(view: View) : RecyclerView.ViewHolder(view) {
+        val stageTextView: TextView = view.findViewById(R.id.stageTextView)
         val commandTextView: TextView = view.findViewById(R.id.commandTextView)
         val progressLayout: LinearLayout = view.findViewById(R.id.progressLayout)
         val progressBar: ProgressBar = view.findViewById(R.id.progressBar)
         val progressTextView: TextView = view.findViewById(R.id.progressTextView)
+        val noteTextView: TextView = view.findViewById(R.id.noteTextView)
         val expandButton: LinearLayout = view.findViewById(R.id.expandButton)
         val expandTextView: TextView = view.findViewById(R.id.expandTextView)
         val expandIcon: ImageView = view.findViewById(R.id.expandIcon)
@@ -63,7 +65,15 @@ class StrategyResultAdapter(
     override fun onBindViewHolder(holder: StrategyViewHolder, position: Int) {
         val strategy = strategies[position]
 
+        holder.stageTextView.text = when (strategy.stage) {
+            "quick" -> context.getString(R.string.test_stage_quick)
+            "adaptive" -> context.getString(R.string.test_stage_adaptive)
+            "full" -> context.getString(R.string.test_stage_full)
+            else -> context.getString(R.string.test_stage_queued)
+        }
         holder.commandTextView.text = strategy.command
+        holder.noteTextView.text = strategy.note.orEmpty()
+        holder.noteTextView.visibility = if (strategy.note.isNullOrBlank()) View.GONE else View.VISIBLE
 
         if (strategy.totalRequests > 0) {
             holder.progressLayout.visibility = View.VISIBLE
@@ -113,6 +123,14 @@ class StrategyResultAdapter(
             super.onBindViewHolder(holder, position, payloads)
         } else {
             val strategy = strategies[position]
+            holder.stageTextView.text = when (strategy.stage) {
+                "quick" -> context.getString(R.string.test_stage_quick)
+                "adaptive" -> context.getString(R.string.test_stage_adaptive)
+                "full" -> context.getString(R.string.test_stage_full)
+                else -> context.getString(R.string.test_stage_queued)
+            }
+            holder.noteTextView.text = strategy.note.orEmpty()
+            holder.noteTextView.visibility = if (strategy.note.isNullOrBlank()) View.GONE else View.VISIBLE
 
             if (strategy.totalRequests > 0) {
                 holder.progressLayout.visibility = View.VISIBLE

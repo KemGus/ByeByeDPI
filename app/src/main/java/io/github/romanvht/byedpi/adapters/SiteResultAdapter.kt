@@ -27,7 +27,12 @@ class SiteResultAdapter : RecyclerView.Adapter<SiteResultAdapter.SiteViewHolder>
     override fun onBindViewHolder(holder: SiteViewHolder, position: Int) {
         val site = sites[position]
         holder.siteTextView.text = site.site
-        holder.resultTextView.text = "${site.successCount}/${site.totalCount}"
+        val detail = buildString {
+            append("${site.successCount}/${site.totalCount}")
+            site.outcome?.takeIf { it != "SUCCESS" }?.let { append(" · ").append(it.lowercase()) }
+            if (site.latencyMs > 0) append(" · ").append(site.latencyMs).append("ms")
+        }
+        holder.resultTextView.text = detail
     }
 
     override fun getItemCount(): Int {
