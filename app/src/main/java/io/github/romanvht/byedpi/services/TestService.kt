@@ -301,17 +301,44 @@ class TestService : Service() {
                     "Known-zero full results are skipped. Only strategies that get something through here receive the full ${usable.size}-site validation.")
 
                 val quickTested = mutableSetOf<String>()
+                val quickScores = mutableMapOf<String, Int>()
+                var bestFullPercentage = 0
+                var perfect = false
+
+                suspend fun validateFinalist(strategy: StrategyResult, title: String) {
+                    strategy.stage = "full"
+                    runStrategy(strategy, strategies.indexOf(strategy), fullOptions, earlyDrop = false, validateStreaming = true)
+                    settle(strategy, title, full = true)
+                    fullTested.add(strategy.command)
+                    val validated = fullTested.mapNotNull { cmd -> strategies.firstOrNull { it.command == cmd } }
+                    bestFullPercentage = validated.maxOfOrNull { it.successPercentage } ?: 0
+                    mutableState.value = state.value.copy(
+                        bestCommand = validated.maxByOrNull { it.successPercentage }?.command,
+                        bestPercentage = bestFullPercentage,
+                    )
+                    if (strategy.successPercentage >= 100) {
+                        perfect = true
+                        decide(DecisionKind.Stop, "Reached 100% in full validation", strategy.command)
+                    }
+                }
+
                 for ((index, strategy) in strategies.toList().withIndex()) {
                     strategy.stage = "quick"
                     runStrategy(strategy, index, quickOptions)
                     settle(strategy, "quick screen", full = false)
                     quickTested.add(strategy.command)
+                    quickScores[strategy.command] = strategy.successPercentage
+                    if (strategy.successPercentage >= 75 && strategy.successPercentage >= bestFullPercentage + 10) {
+                        decide(DecisionKind.Order, "Checking a strong quick-screen leader now",
+                            "${strategy.successPercentage}% quick; validating before the rest of the list")
+                        validateFinalist(strategy, "early full validation")
+                        if (perfect) break
+                    }
                 }
 
-                fun quickScores() = strategies.filter { it.command in quickTested || it.stage == "adaptive" }
-                    .associate { it.command to it.successPercentage }
+                fun quickScores() = quickScores.toMap()
 
-                if (getPreferences().getBoolean("byedpi_proxytest_adaptive", false)) {
+                if (!perfect && getPreferences().getBoolean("byedpi_proxytest_adaptive", true)) {
                     mutableState.value = state.value.copy(phase = "adaptive", status = "Improving quick-screen winners")
                     var best = quickScores().values.maxOrNull() ?: 0
                     for (round in 1..2) {
@@ -344,6 +371,7 @@ class TestService : Service() {
                             runStrategy(strategy, strategies.lastIndex, quickOptions)
                             quickTested.add(command)
                             val score = strategy.successPercentage
+                            quickScores[command] = score
                             val verdict = when {
                                 score > best -> "improved best $best% -> $score%"
                                 score > parent -> "better than parent ($parent% -> $score%)"
@@ -364,8 +392,8 @@ class TestService : Service() {
                     }
                 }
 
-                val ranked = strategies.filter { it.isCompleted && it.successPercentage > 0 && (it.command in quickTested || it.stage == "adaptive") }
-                    .sortedWith(compareByDescending<StrategyResult> { it.successPercentage }.thenByDescending { it.successCount })
+                val ranked = strategies.filter { (quickScores[it.command] ?: 0) > 0 }
+                    .sortedWith(compareByDescending<StrategyResult> { quickScores[it.command] ?: 0 }.thenByDescending { it.successCount })
                 val savedWinner = book.fullWinners(network.key).firstOrNull()
                     ?.let { command -> strategies.firstOrNull { it.command == command } }
                 val promotions = (ranked + listOfNotNull(savedWinner))
@@ -373,24 +401,13 @@ class TestService : Service() {
                     .take(StrategyPlanner.promoteCount(commands.size))
                 if (promotions.isEmpty()) {
                     decide(DecisionKind.Stop, "No strategy passed the quick screen", "Full validation would only repeat zeroes on more sites")
-                } else {
+                } else if (!perfect) {
                     mutableState.value = state.value.copy(phase = "full", status = "Full validation of ${promotions.size} finalists")
                     decide(DecisionKind.Order, "Full validation: ${promotions.size} finalists",
-                        promotions.joinToString("\n") { "${it.successPercentage}% quick  ${it.command}" })
-                    for (strategy in promotions) {
-                        strategy.stage = "full"
-                        runStrategy(strategy, strategies.indexOf(strategy), fullOptions, earlyDrop = false, validateStreaming = true)
-                        settle(strategy, "full validation", full = true)
-                        fullTested.add(strategy.command)
-                        val validated = fullTested.mapNotNull { cmd -> strategies.firstOrNull { it.command == cmd } }
-                        mutableState.value = state.value.copy(
-                            bestCommand = validated.maxByOrNull { it.successPercentage }?.command,
-                            bestPercentage = validated.maxOfOrNull { it.successPercentage } ?: 0,
-                        )
-                        if (strategy.successPercentage >= 100) {
-                            decide(DecisionKind.Stop, "Reached 100% in full validation", strategy.command)
-                            break
-                        }
+                        promotions.joinToString("\n") { "${quickScores[it.command] ?: it.successPercentage}% quick  ${it.command}" })
+                    for (strategy in promotions.filter { it.command !in fullTested }) {
+                        validateFinalist(strategy, "full validation")
+                        if (perfect) break
                     }
                 }
 
