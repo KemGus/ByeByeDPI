@@ -212,6 +212,10 @@
     <string name="dns_custom">Custom</string>
     <string name="main_strategy_picker">Change strategy</string>
     <string name="main_strategy_no_pinned">Pin the strategies you need in the editor</string>
+    <string name="main_network_verified_active">%1$s • verified strategy: %2$d%%</string>
+    <string name="main_network_verified_available">%1$s • verified strategy available: %2$d%%</string>
+    <string name="main_network_legacy">%1$s • older measurement: %2$d%%</string>
+    <string name="main_network_unverified">%1$s • no verified strategy</string>
     <string name="diagnostics">Diagnostics</string>
     <string name="diagnostic_copy">Copy</string>
     <string name="diagnostic_device">Device</string>
@@ -258,6 +262,11 @@
     <string name="decision_log_clear">Clear log</string>
     <string name="network_panel_current">Network: %1$s</string>
     <string name="network_panel_best">Best result here: %1$d%%</string>
+    <string name="network_panel_best_verified">Best verified result here: %1$d%%</string>
+    <string name="network_panel_best_unverified">Best result here: %1$d%% (quick screen only, unverified)</string>
+    <string name="network_panel_best_legacy">Best result here: %1$d%% (verified on an older site list)</string>
+    <string name="network_panel_active">Currently active: %1$s</string>
+    <string name="network_panel_active_none">No active strategy is set</string>
     <string name="network_panel_none">No results for this network yet</string>
     <string name="kind_run">Run</string>
     <string name="kind_order">Order</string>
@@ -280,4 +289,5 @@
     <string name="test_stage_adaptive">Variation</string>
     <string name="test_stage_full">Full validation</string>
     <string name="test_stage_queued">Queued</string>
+    <string name="test_stage_active">%1$s • active</string>
 </resources>

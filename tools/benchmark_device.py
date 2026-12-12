@@ -21,6 +21,8 @@ def main():
     ap.add_argument("--apk", help="install this APK before benchmarking")
     ap.add_argument("--start", action="store_true", help="start proxy test service")
     ap.add_argument("--stop", action="store_true", help="stop proxy test service")
+    ap.add_argument("--start-service", action="store_true", help="start the real VPN service first")
+    ap.add_argument("--stop-service", action="store_true", help="stop the real proxy/VPN service")
     ap.add_argument("--wait", type=int, default=0, help="seconds to wait before extraction")
     ap.add_argument("--out", default="bench", help="output directory")
     args = ap.parse_args()
@@ -31,23 +33,39 @@ def main():
     if args.apk:
         print(adb("install", "-r", args.apk).strip())
     run_after_ms = 0
-    if args.start:
-        try:
-            prior = json.loads(run_as("decision_log.json") or "[]")
-            run_after_ms = max((int(item.get("time", 0)) for item in prior), default=0)
-        except Exception:
-            run_after_ms = 0
-        r = adb("shell", "wm dismiss-keyguard", check=False)
-        adb("shell", f"am start -n {PKG}/io.github.romanvht.byedpi.activities.BenchmarkActivity", check=False)
-        print(r.strip() or "start requested")
+    if args.start_service or args.stop_service or args.start or args.stop:
+        adb("shell", "wm dismiss-keyguard", check=False)
+    if args.start_service or args.stop_service:
+        extra = " --ez start_service true" if args.start_service else " --ez stop_service true"
+        adb("shell", f"am start -n {PKG}/io.github.romanvht.byedpi.activities.BenchmarkActivity{extra}", check=False)
+        print("service start requested" if args.start_service else "service stop requested")
+        if args.start_service:
+            time.sleep(4)
+    if args.start or args.stop:
+        if args.start:
+            try:
+                prior = json.loads(run_as("decision_log.json") or "[]")
+                run_after_ms = max((int(item.get("time", 0)) for item in prior), default=0)
+            except Exception:
+                run_after_ms = 0
+        extra = " --ez stop true" if args.stop else ""
+        adb("shell", f"am start -n {PKG}/io.github.romanvht.byedpi.activities.BenchmarkActivity{extra}", check=False)
+        print("stop requested" if args.stop else "start requested")
     started = time.time()
     if args.wait:
         time.sleep(args.wait)
 
+    previous_meta = out / "device_meta.json"
+    if run_after_ms == 0 and previous_meta.exists():
+        try:
+            run_after_ms = int(json.loads(previous_meta.read_text(encoding="utf-8")).get("run_after_ms", 0))
+        except Exception:
+            pass
     meta = {
         "started_epoch": started,
         "elapsed_seconds": round(time.time() - started, 3),
         "device": state,
+        "run_after_ms": run_after_ms,
         "network": adb("shell", "dumpsys connectivity | sed -n '1,35p'", check=False),
     }
     (out / "device_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -72,7 +90,9 @@ def main():
             summary = {"strategies": len(results), "completed": len(completed), "stages": stages, "best_percent": best[0], "best_command": best[1]}
             if decisions_file.exists():
                 decisions = json.loads(decisions_file.read_text(encoding="utf-8"))
-                current = [item for item in decisions if item.get("time", 0) > run_after_ms]
+                starts = [item.get("time", 0) for item in decisions if str(item.get("title", "")).startswith("Test started")]
+                cutoff = max([run_after_ms, *starts])
+                current = [item for item in decisions if item.get("time", 0) >= cutoff]
                 times = [item.get("time", 0) for item in current if item.get("time")]
                 if len(times) >= 2:
                     summary["decision_span_seconds"] = round((max(times) - min(times)) / 1000, 3)

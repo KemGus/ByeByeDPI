@@ -212,6 +212,10 @@
     <string name="dns_custom">Свой</string>
     <string name="main_strategy_picker">Сменить стратегию</string>
     <string name="main_strategy_no_pinned">Закрепите нужные стратегии в редакторе</string>
+    <string name="main_network_verified_active">%1$s • проверенная стратегия: %2$d%%</string>
+    <string name="main_network_verified_available">%1$s • есть проверенная стратегия: %2$d%%</string>
+    <string name="main_network_legacy">%1$s • старая проверка: %2$d%%</string>
+    <string name="main_network_unverified">%1$s • проверенной стратегии нет</string>
     <string name="diagnostics">Диагностика</string>
     <string name="diagnostic_copy">Копировать</string>
     <string name="diagnostic_device">Устройство</string>
@@ -258,6 +262,11 @@
     <string name="decision_log_clear">Очистить журнал</string>
     <string name="network_panel_current">Сеть: %1$s</string>
     <string name="network_panel_best">Лучший результат здесь: %1$d%%</string>
+    <string name="network_panel_best_verified">Лучший проверенный результат здесь: %1$d%%</string>
+    <string name="network_panel_best_unverified">Лучший результат здесь: %1$d%% (только быстрый отбор, не подтверждено)</string>
+    <string name="network_panel_best_legacy">Лучший результат здесь: %1$d%% (проверен на старом списке сайтов)</string>
+    <string name="network_panel_active">Сейчас активна: %1$s</string>
+    <string name="network_panel_active_none">Сейчас активная стратегия не задана</string>
     <string name="network_panel_none">Для этой сети ещё нет результатов</string>
     <string name="kind_run">Запуск</string>
     <string name="kind_order">Порядок</string>
@@ -280,4 +289,5 @@
     <string name="test_stage_adaptive">Вариация</string>
     <string name="test_stage_full">Полная проверка</string>
     <string name="test_stage_queued">В очереди</string>
+    <string name="test_stage_active">%1$s • активна</string>
 </resources>

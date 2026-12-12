@@ -32,7 +32,7 @@ class StrategyMutatorTest {
     fun ttlStaysInRange() {
         repeat(100) { round ->
             val ttl = StrategyMutator.mutate("-t2", Random(round))!!.removePrefix("-t").toInt()
-            assertTrue(ttl in 1..30)
+            assertTrue(ttl in 2..10)
         }
     }
 
@@ -68,12 +68,25 @@ class StrategyMutatorTest {
     }
 
     @Test
-    fun onlyKnownFlagCombinationsAreProduced() {
-        val known = setOf("+s", "+sm", "+se", "+h", "+hm", "+he")
+    fun tlsFlagsNeverBecomeHttpHostFlags() {
         repeat(200) { round ->
             val mutated = StrategyMutator.mutate("-s20+s", Random(round)) ?: return@repeat
             val flags = "+" + mutated.substringAfter("+", "")
-            if (flags != "+") assertTrue(mutated, flags in known)
+            if (flags != "+") assertTrue(mutated, flags in setOf("+s", "+sm", "+se"))
+        }
+        repeat(200) { round ->
+            val mutated = StrategyMutator.mutate("-q5+h", Random(round)) ?: return@repeat
+            val flags = "+" + mutated.substringAfter("+", "")
+            if (flags != "+") assertTrue(mutated, flags in setOf("+h", "+hm", "+he"))
+        }
+    }
+
+    @Test
+    fun fakeOffsetFlagsArePreserved() {
+        repeat(100) { round ->
+            StrategyMutator.mutate("-f-1+sm", Random(round))?.let { mutated ->
+                assertTrue(mutated, mutated.endsWith("+sm"))
+            }
         }
     }
 }

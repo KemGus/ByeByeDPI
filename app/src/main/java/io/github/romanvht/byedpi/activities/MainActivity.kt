@@ -412,6 +412,24 @@ class MainActivity : BaseActivity() {
                 }
             }
         }
+        updateNetworkStatus()
+    }
+
+    private fun updateNetworkStatus() {
+        lifecycleScope.launch {
+            val best = withContext(Dispatchers.IO) { NetworkProfileUtils.bestFor(this@MainActivity) }
+            if (isFinishing) return@launch
+            binding.networkStatus.text = when {
+                best.command != null && best.verified && best.currentCorpus && best.inUse ->
+                    getString(R.string.main_network_verified_active, best.network.label, best.score)
+                best.command != null && best.verified && best.currentCorpus ->
+                    getString(R.string.main_network_verified_available, best.network.label, best.score)
+                best.command != null && best.verified ->
+                    getString(R.string.main_network_legacy, best.network.label, best.score)
+                else -> getString(R.string.main_network_unverified, best.network.label)
+            }
+            binding.networkStatus.visibility = View.VISIBLE
+        }
     }
 
     private fun updateStrategyButton() {

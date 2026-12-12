@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
 object ServiceManager {
     private const val TAG = "ServiceManager"
     private const val PAUSE_NOTIFICATION_ID = 3
-    private const val NETWORK_SETTLE_MS = 2_000L
+    private const val NETWORK_SETTLE_MS = 4_000L
     private val scope = CoroutineScope(
         Dispatchers.Main.immediate + SupervisorJob() + CoroutineExceptionHandler {
             _, error -> Log.e(TAG, "Service command failed", error)
@@ -35,6 +35,7 @@ object ServiceManager {
     private val mutex = Mutex()
     private var application: Application? = null
     private var session: Session? = null
+    private var lastNetworkKey: String? = null
 
     private class Session(val mode: Mode, val engine: NativeEngine) {
         val configuration = CompletableDeferred<Configuration>()
@@ -286,12 +287,11 @@ object ServiceManager {
     /** Restart with the best known strategy when the physical network changes (in auto mode). */
     private suspend fun switchOnNetworkChange(current: Session) {
         val app = application ?: return
-        var lastNetwork: String? = null
         NetworkProfileUtils.networkChanges(app).collectLatest {
             delay(NETWORK_SETTLE_MS) // the Wi-Fi name is not always readable right after the network appears
             val best = withContext(Dispatchers.IO) { NetworkProfileUtils.bestFor(app) }
-            if (best.network.key == lastNetwork) return@collectLatest
-            lastNetwork = best.network.key
+            if (best.network.key == lastNetworkKey) return@collectLatest
+            lastNetworkKey = best.network.key
 
             val mode = NetworkProfileUtils.applyMode(app)
             fun decide(kind: DecisionKind, title: String, detail: String = "") = DecisionLogUtils.add(app, kind, title, detail)
@@ -301,8 +301,9 @@ object ServiceManager {
                 best.command == null -> decide(DecisionKind.Skip, "No saved strategy for this network", "Run a test here to teach the app what works")
                 best.inUse -> decide(DecisionKind.Skip, "Already using the best strategy (${best.score}%)", best.command)
                 mode != ApplyMode.Auto -> decide(DecisionKind.Skip, "A better strategy exists (${best.score}%) but auto-switch is ${mode.value}", best.command)
+                !best.verified -> decide(DecisionKind.Skip, "Best result is only a quick screen (${best.score}%); not auto-switching", best.command)
                 else -> {
-                    decide(DecisionKind.Switch, "Switching to the best for ${best.network.label} (${best.score}%)", best.command)
+                    decide(DecisionKind.Switch, "Switching to the best verified strategy for ${best.network.label} (${best.score}%)", best.command)
                     NetworkProfileUtils.apply(app, best.command)
                     restart(app, current.mode)
                 }

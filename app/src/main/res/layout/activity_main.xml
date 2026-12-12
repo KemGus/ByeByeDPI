@@ -254,6 +254,21 @@
                 android:textColor="?android:textColorSecondary"
                 tools:text="127.0.0.1:1080" />
 
+            <com.google.android.material.textview.MaterialTextView
+                android:id="@+id/network_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:maxWidth="300dp"
+                android:maxLines="2"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:textSize="12sp"
+                android:textColor="?android:textColorSecondary"
+                android:visibility="gone"
+                tools:text="RT-5WiFi-97 • verified 86%"
+                tools:visibility="visible" />
+
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/strategy_button"
                 android:layout_width="wrap_content"

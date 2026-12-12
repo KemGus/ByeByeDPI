@@ -63,20 +63,57 @@ object StrategyPlanner {
         }
     }
 
-    /** Small representative screen: important blocked services plus a couple of open canaries. */
+    private fun serviceBucket(site: String): Int {
+        val host = site.removePrefix("https://").removePrefix("http://").substringBefore('/').lowercase()
+        return when {
+            "googlevideo" in host -> 0
+            "youtube" in host || "youtu.be" == host || "ytimg" in host || "ggpht" in host ||
+                "googleapis" in host || "googleusercontent" in host -> 1
+            "discord" in host -> 2
+            "instagram" in host || "cdninstagram" in host -> 3
+            "telegram" in host || "telesco.pe" in host || "telegra.ph" in host -> 4
+            "x.com" == host || "twitter" in host || "twimg" in host -> 5
+            else -> 6
+        }
+    }
+
+    private fun coreHostRank(site: String): Int {
+        val host = site.removePrefix("https://").removePrefix("http://").substringBefore('/').lowercase()
+        return when {
+            "googlevideo" in host && site.contains("generate_204") -> 0
+            host == "www.youtube.com" || host == "youtube.com" || host == "youtu.be" -> 0
+            host == "discord.com" || host == "discordapp.com" -> 0
+            host == "instagram.com" || host == "www.instagram.com" -> 0
+            host == "web.telegram.org" || host == "core.telegram.org" -> 0
+            host == "x.com" || host == "twitter.com" -> 0
+            else -> 1
+        }
+    }
+
+    /** Small representative screen: fixed service quotas first, then the best remaining sites. */
     fun quickSites(all: List<String>, open: Set<String>, dead: Set<String>, limit: Int = QUICK_SCREEN_SITES): List<String> {
         val usable = informativeSites(all, open, dead)
-        val canaries = usable.filter { it in open }.take(2)
+        val canaries = usable.filter { it in open }.take(3)
         val positions = usable.withIndex().associate { it.value to it.index }
         val blocked = usable.filter { it !in open }
+            .sortedWith(compareBy<String> { coreHostRank(it) }.thenBy { positions.getValue(it) })
+        val quotas = listOf(0 to 3, 1 to 2, 2 to 2, 3 to 2, 5 to 1, 4 to 1, 6 to 1)
+        val picked = mutableListOf<String>()
+        for ((bucket, quota) in quotas) {
+            picked += blocked.filter { serviceBucket(it) == bucket && it !in picked }.take(quota)
+        }
+        picked += blocked.filter { it !in picked }
             .sortedWith(compareByDescending<String> { priority(it) }.thenBy { positions.getValue(it) })
-        val picked = (blocked.take((limit - canaries.size).coerceAtLeast(1)) + canaries).distinct()
-        return if (picked.isNotEmpty()) picked else usable.take(limit)
+            .take((limit - canaries.size - picked.size).coerceAtLeast(0))
+        val result = (picked.take((limit - canaries.size).coerceAtLeast(1)) + canaries).distinct()
+        return if (result.isNotEmpty()) result else usable.take(limit)
     }
 
     /** Sites that not a single one of enough measured strategies got through. */
     fun deadSites(results: List<Map<String, Int>>, minStrategies: Int = 5): Set<String> {
         if (results.size < minStrategies) return emptySet()
-        return results.flatMap { it.keys }.filter { site -> results.all { (it[site] ?: 0) == 0 } }.toSet()
+        return results.flatMap { it.keys }.filter { site ->
+            results.all { it.containsKey(site) && (it[site] ?: 0) == 0 }
+        }.toSet()
     }
 }

@@ -35,6 +35,7 @@ import io.github.romanvht.byedpi.utility.ApplyMode
 import io.github.romanvht.byedpi.utility.HistoryUtils
 import io.github.romanvht.byedpi.utility.NetworkProfileUtils
 import io.github.romanvht.byedpi.utility.getStringNotNull
+import io.github.romanvht.byedpi.utility.getCmdArgs
 import io.github.romanvht.byedpi.utility.getPreferences
 import io.github.romanvht.byedpi.utility.mode
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,7 @@ class TestActivity : BaseActivity() {
 
     private lateinit var networkTextView: TextView
     private lateinit var networkBestTextView: TextView
+    private lateinit var networkActiveTextView: TextView
     private lateinit var applyToggleGroup: MaterialButtonToggleGroup
     private lateinit var applyBestButton: MaterialButton
     private lateinit var wifiPermissionButton: MaterialButton
@@ -82,6 +84,9 @@ class TestActivity : BaseActivity() {
         strategyAdapter = StrategyResultAdapter(this,
             onApply = { command ->
                 addToHistory(command)
+            },
+            isActive = { command ->
+                command == prefs.getCmdArgs()
             }
         )
 
@@ -142,6 +147,7 @@ class TestActivity : BaseActivity() {
     private fun setupNetworkPanel() {
         networkTextView = findViewById(R.id.networkTextView)
         networkBestTextView = findViewById(R.id.networkBestTextView)
+        networkActiveTextView = findViewById(R.id.networkActiveTextView)
         applyToggleGroup = findViewById(R.id.applyToggleGroup)
         applyBestButton = findViewById(R.id.applyBestButton)
         wifiPermissionButton = findViewById(R.id.wifiPermissionButton)
@@ -180,10 +186,18 @@ class TestActivity : BaseActivity() {
         lifecycleScope.launch {
             val best = withContext(Dispatchers.IO) { NetworkProfileUtils.bestFor(this@TestActivity) }
             networkTextView.text = getString(R.string.network_panel_current, best.network.label)
-            networkBestTextView.text = if (best.command == null) getString(R.string.network_panel_none)
-            else getString(R.string.network_panel_best, best.score)
+            networkBestTextView.text = when {
+                best.command == null -> getString(R.string.network_panel_none)
+                best.verified && best.currentCorpus -> getString(R.string.network_panel_best_verified, best.score)
+                best.verified -> getString(R.string.network_panel_best_legacy, best.score)
+                else -> getString(R.string.network_panel_best_unverified, best.score)
+            }
+            val activeCommand = prefs.getCmdArgs()
+            networkActiveTextView.text = if (activeCommand.isBlank()) getString(R.string.network_panel_active_none)
+            else getString(R.string.network_panel_active, activeCommand)
+            strategyAdapter.refreshActiveState()
 
-            pendingBest = best.command?.takeIf { !best.inUse }
+            pendingBest = best.command?.takeIf { best.verified && !best.inUse }
             applyBestButton.visibility = if (pendingBest != null && !isTesting) View.VISIBLE else View.GONE
             wifiPermissionButton.visibility = if (NetworkProfileUtils.hasLocationPermission(this@TestActivity)) View.GONE else View.VISIBLE
 
@@ -284,6 +298,7 @@ class TestActivity : BaseActivity() {
         if (isTesting) return
 
         prefs.edit(commit = true) { putString("byedpi_cmd_args", command) }
+        strategyAdapter.refreshActiveState()
         lifecycleScope.launch(Dispatchers.IO) {
             cmdHistoryUtils.addCommand(command)
 

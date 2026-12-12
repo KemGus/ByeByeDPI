@@ -33,7 +33,10 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 
 class TestService : Service() {
 
@@ -176,7 +179,10 @@ class TestService : Service() {
             var currentStrategy: StrategyResult? = null
             var prepared = false
             var failed = false
+            var resumeMode: Mode? = null
+            var activeCommand = ""
             val strategies = mutableListOf<StrategyResult>()
+            val fullTested = mutableSetOf<String>()
             val stopWatcher = launch {
                 try {
                     state.first { it.isStopping }
@@ -196,6 +202,38 @@ class TestService : Service() {
                     Toast.makeText(this@TestService, R.string.test_settings_domain_empty, Toast.LENGTH_LONG).show()
                     return@launch
                 }
+                activeCommand = getPreferences().getCmdArgs().trim()
+                resumeMode = if (appStatus.first == AppStatus.Running) appStatus.second else null
+                ServiceManager.waitStop()
+                val networkReady = waitForPhysicalNetwork()
+                if (!networkReady) {
+                    decide(DecisionKind.Skip, "Physical network was slow to settle after stopping the service",
+                        "Continuing after the timeout; early measurements may be less reliable")
+                }
+                delay(500)
+
+                val network = withContext(Dispatchers.IO) { NetworkProfileUtils.currentNetwork(this@TestService) }
+                val corpusHash = withContext(Dispatchers.IO) { NetworkProfileUtils.activeCorpusHash(this@TestService) }
+                val book = withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService) }
+                val known = book.scores(network.key, corpusHash)
+                val knownDead = book.deadSites(network.key, System.currentTimeMillis())
+                    .filter { StrategyPlanner.priority(it) < 4 }.toSet()
+                val candidateCommands = if (activeCommand.isNotEmpty() && activeCommand !in options.commands) {
+                    options.commands + activeCommand
+                } else options.commands
+                val ordered = StrategyPlanner.order(candidateCommands, known)
+                val fullZeroes = book.fullZeroes(network.key, corpusHash)
+                val commands = ordered.filter { it !in fullZeroes || it == activeCommand }.shuffled()
+                val proven = commands.count { (known[it] ?: 0) > 0 }
+                decide(DecisionKind.Run, "Test started on ${network.label}",
+                    "${commands.size} strategies, network id ${network.key}, ${known.size} already scored here")
+                decide(DecisionKind.Order, "Random order: $proven proven, ${commands.size - proven} untested or uncertain, ${fullZeroes.size} recent known-zero skipped",
+                    commands.take(3).mapIndexed { i, c -> "${i + 1}. ${known[c]?.let { "$it%" } ?: "new"}  $c" }.joinToString("\n"))
+                strategies.addAll(commands.map { StrategyResult(command = it) })
+                prepared = true
+                getPreferences().edit(commit = true) { putBoolean("is_test_running", true) }
+                publish(strategies, 0)
+
                 val discoveredSites = withContext(Dispatchers.IO) {
                     GoogleVideoUtils.augmentSites(options.sites, (options.requestTimeout * 1000).toInt().coerceAtMost(3000))
                 }
@@ -203,50 +241,46 @@ class TestService : Service() {
                     options = options.copy(sites = discoveredSites)
                     decide(DecisionKind.Run, "Using the GoogleVideo node chosen for this network", discoveredSites.first())
                 }
-                val network = withContext(Dispatchers.IO) { NetworkProfileUtils.currentNetwork(this@TestService) }
-                val book = withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService) }
-                val known = book.scores(network.key)
-                val knownDead = book.deadSites(network.key, System.currentTimeMillis())
-                val ordered = StrategyPlanner.order(options.commands, known)
-                val fullZeroes = book.fullZeroes(network.key)
-                val commands = ordered.filter { it !in fullZeroes }
-                val proven = commands.count { (known[it] ?: 0) > 0 }
-                decide(DecisionKind.Run, "Test started on ${network.label}",
-                    "${commands.size} strategies, network id ${network.key}, ${known.size} already scored here")
-                decide(DecisionKind.Order, "Order: $proven proven first, ${commands.size - proven} untested or uncertain, ${fullZeroes.size} known-zero skipped",
-                    commands.take(3).mapIndexed { i, c -> "${i + 1}. ${known[c]?.let { "$it%" } ?: "new"}  $c" }.joinToString("\n"))
-                strategies.addAll(commands.map { StrategyResult(command = it) })
-                prepared = true
-                getPreferences().edit(commit = true) { putBoolean("is_test_running", true) }
-                publish(strategies, 0)
-                ServiceManager.waitStop()
+                val controlledSites = ControlledProbeUtils.augmentSites(options.sites)
+                if (controlledSites != options.sites) {
+                    options = options.copy(sites = controlledSites)
+                    decide(DecisionKind.Run, "Using sustained-download probes for the main services",
+                        "These probes measure at least 64 KiB through fixed public speed-test servers while keeping the service SNI")
+                }
+                settings = options
 
                 mutableState.value = state.value.copy(phase = "baseline", status = "Measuring direct access")
                 // Sites that already load without any bypass, or that nothing ever got through, say nothing
                 // about which strategy is best. Measure them once, then leave them out of the comparison.
-                val direct = SiteCheckUtils(null, 0).checkSitesAsync(
+                val direct = SiteCheckUtils(null, 0).checkSitesDetailedAsync(
                     sites = options.sites.filter { it !in knownDead },
                     requestsCount = 1,
-                    requestTimeout = options.requestTimeout,
-                    concurrentRequests = maxOf(options.requestLimit, 50),
+                    requestTimeout = minOf(options.requestTimeout, 3),
+                    concurrentRequests = options.requestLimit.coerceIn(2, 8),
                     fullLog = false,
                 )
-                val open = direct.filter { it.second > 0 }.map { it.first }.toSet()
+                val open = direct.filter { it.successCount > 0 }.map { it.site }.toSet()
+                val controlledDiagnostics = direct.filter { "#connect=" in it.site }
+                    .associate { it.site to "${it.outcome} ${it.bytesRead} bytes in ${it.latencyMs} ms" }
+                val validatedControlled = ControlledProbeUtils.removeInvalid(options.sites, open)
+                if (validatedControlled.size != options.sites.size) {
+                    decide(DecisionKind.Run, "Some controlled probes are not usable on this network",
+                        ControlledProbeUtils.validationSummary(open, controlledDiagnostics))
+                    options = options.copy(sites = validatedControlled)
+                } else if (options.sites.any { "#connect=" in it }) {
+                    decide(DecisionKind.Run, "Controlled probe endpoints are reachable",
+                        ControlledProbeUtils.validationSummary(open, controlledDiagnostics))
+                }
                 val usable = StrategyPlanner.informativeSites(options.sites, open, knownDead)
                 decide(DecisionKind.Run, "Without any bypass ${open.size} of ${options.sites.size} sites already load",
                     "${knownDead.size} sites are known to be unreachable here. Comparing on ${usable.size} sites: " +
                         "everything blocked plus ${StrategyPlanner.CANARY_SITES} open ones as a sanity check")
                 val fullOptions = options.copy(sites = usable)
-                val fullTested = mutableSetOf<String>()
-                val streamingProbes = mutableListOf<String>()
-                val streamingProbeAttempts = AtomicInteger(0)
-
                 suspend fun runStrategy(
                     strategy: StrategyResult,
                     index: Int,
                     run: TestSettings,
                     earlyDrop: Boolean = true,
-                    validateStreaming: Boolean = false,
                 ) {
                     ensureActive()
                     currentStrategy = strategy
@@ -257,9 +291,9 @@ class TestService : Service() {
                     strategy.totalRequests = run.sites.size * run.requestsCount
                     publish(strategies, index + 1)
                     val configuration = withContext(Dispatchers.IO) {
-                        runCatching { testConfiguration(this@TestService, strategy.command, run.host, run.port) }
+                        runCatching { testConfiguration(this@TestService, strategy.command, run.host, allocateLoopbackPort()) }
                     }.getOrNull()
-                    if (configuration == null || !checkStrategy(strategy, strategies, configuration, run, earlyDrop, validateStreaming, streamingProbes, streamingProbeAttempts)) {
+                    if (configuration == null || !checkStrategy(strategy, strategies, configuration, run, earlyDrop, open)) {
                         if (configuration == null || strategy.siteResults.isEmpty()) resetStrategyResult(strategy, run)
                     }
                     strategy.isCompleted = true
@@ -271,24 +305,58 @@ class TestService : Service() {
                 }
 
                 suspend fun settle(strategy: StrategyResult, title: String, full: Boolean = true) {
+                    val latencies = strategy.siteResults.filter { it.successCount > 0 && it.latencyMs > 0 }
+                        .map { it.latencyMs }.sorted()
+                    val medianLatency = if (latencies.isEmpty()) 0L else latencies[latencies.size / 2]
                     withContext(Dispatchers.IO) {
-                        NetworkProfileUtils.record(this@TestService, network, strategy.command, strategy.successPercentage, full)
+                        NetworkProfileUtils.record(this@TestService, network, strategy.command, strategy.measuredPercentage, full, medianLatency)
                     }
-                    decide(DecisionKind.Result, "${strategy.successPercentage}%  (${strategy.successCount}/${strategy.totalRequests})  $title".trim(), strategy.command)
+                    decide(DecisionKind.Result, "${strategy.measuredPercentage}%  (${strategy.successCount}/${strategy.totalRequests})  $title".trim(), strategy.command)
+                }
+
+
+                fun mergeRepeatedResults(firstResults: Map<String, SiteResult>, secondResults: Map<String, SiteResult>): List<SiteResult> {
+                    return (secondResults.keys + firstResults.keys).distinct().map { site ->
+                        val first = firstResults[site]
+                        val second = secondResults[site]
+                        val successes = (first?.successCount ?: 0) + (second?.successCount ?: 0)
+                        val totals = (first?.totalCount ?: 0) + (second?.totalCount ?: 0)
+                        val latencies = listOfNotNull(first?.latencyMs, second?.latencyMs).filter { it > 0 }
+                        SiteResult(
+                            site = site,
+                            successCount = successes,
+                            totalCount = totals,
+                            outcome = when {
+                                successes == totals && totals > 0 -> when {
+                                    first?.outcome == ProbeOutcome.HTTP_REACHABLE.name || second?.outcome == ProbeOutcome.HTTP_REACHABLE.name -> ProbeOutcome.HTTP_REACHABLE.name
+                                    else -> ProbeOutcome.SUCCESS.name
+                                }
+                                successes > 0 -> ProbeOutcome.PARTIAL.name
+                                else -> second?.outcome ?: first?.outcome
+                            },
+                            latencyMs = latencies.minOrNull() ?: 0L,
+                            bytesRead = maxOf(first?.bytesRead ?: 0L, second?.bytesRead ?: 0L),
+                            canary = first?.canary ?: second?.canary ?: false,
+                        )
+                    }
                 }
 
                 // One run can be lucky or unlucky: measure again and keep the average.
                 suspend fun confirm(strategy: StrategyResult) {
-                    val firstCount = strategy.successCount
-                    val firstPercent = strategy.successPercentage
+                    val firstPercent = strategy.measuredPercentage
+                    val firstResults = strategy.siteResults.associate { it.site to it }
                     strategy.isCompleted = false
                     strategy.currentProgress = 0
                     strategy.successCount = 0
                     strategy.siteResults.clear()
-                    runStrategy(strategy, strategies.indexOf(strategy), fullOptions)
-                    val secondPercent = strategy.successPercentage
-                    strategy.successCount = StrategyPlanner.average(firstCount, strategy.successCount)
-                    strategy.note = "average of two runs: $firstPercent% and $secondPercent%"
+                    runStrategy(strategy, strategies.indexOf(strategy), fullOptions, earlyDrop = false)
+                    val secondPercent = strategy.measuredPercentage
+                    val merged = mergeRepeatedResults(firstResults, strategy.siteResults.associate { it.site to it })
+                    strategy.siteResults.clear()
+                    strategy.siteResults.addAll(merged)
+                    strategy.successCount = merged.sumOf { it.successCount }
+                    strategy.totalRequests = merged.sumOf { it.totalCount }
+                    strategy.note = "two validation passes: $firstPercent% and $secondPercent%"
                     publish(strategies)
                     saveResults(strategies)
                     settle(strategy, "average of $firstPercent% and $secondPercent%")
@@ -303,42 +371,66 @@ class TestService : Service() {
                 val quickTested = mutableSetOf<String>()
                 val quickScores = mutableMapOf<String, Int>()
                 var bestFullPercentage = 0
-                var perfect = false
+
+                suspend fun recheckQuick(strategy: StrategyResult) {
+                    val firstPercent = strategy.measuredPercentage
+                    val firstResults = strategy.siteResults.associate { it.site to it }
+                    strategy.stage = "quick recheck"
+                    runStrategy(strategy, strategies.indexOf(strategy), quickOptions, earlyDrop = false)
+                    val secondPercent = strategy.measuredPercentage
+                    val merged = mergeRepeatedResults(firstResults, strategy.siteResults.associate { it.site to it })
+                    strategy.siteResults.clear()
+                    strategy.siteResults.addAll(merged)
+                    strategy.successCount = merged.sumOf { it.successCount }
+                    strategy.totalRequests = merged.sumOf { it.totalCount }
+                    strategy.note = "two quick passes: $firstPercent% and $secondPercent%"
+                    publish(strategies)
+                    saveResults(strategies)
+                    settle(strategy, "pooled quick passes: $firstPercent% and $secondPercent%", full = false)
+                    quickScores[strategy.command] = strategy.measuredPercentage
+                }
 
                 suspend fun validateFinalist(strategy: StrategyResult, title: String) {
                     strategy.stage = "full"
-                    runStrategy(strategy, strategies.indexOf(strategy), fullOptions, earlyDrop = false, validateStreaming = true)
+                    runStrategy(strategy, strategies.indexOf(strategy), fullOptions, earlyDrop = false)
                     settle(strategy, title, full = true)
                     fullTested.add(strategy.command)
                     val validated = fullTested.mapNotNull { cmd -> strategies.firstOrNull { it.command == cmd } }
-                    bestFullPercentage = validated.maxOfOrNull { it.successPercentage } ?: 0
+                    bestFullPercentage = validated.maxOfOrNull { it.measuredPercentage } ?: 0
                     mutableState.value = state.value.copy(
-                        bestCommand = validated.maxByOrNull { it.successPercentage }?.command,
+                        bestCommand = validated.maxByOrNull { it.measuredPercentage }?.command,
                         bestPercentage = bestFullPercentage,
                     )
-                    if (strategy.successPercentage >= 100) {
-                        perfect = true
-                        decide(DecisionKind.Stop, "Reached 100% in full validation", strategy.command)
-                    }
                 }
 
                 for ((index, strategy) in strategies.toList().withIndex()) {
                     strategy.stage = "quick"
-                    runStrategy(strategy, index, quickOptions)
+                    runStrategy(strategy, index, quickOptions, earlyDrop = false)
                     settle(strategy, "quick screen", full = false)
                     quickTested.add(strategy.command)
-                    quickScores[strategy.command] = strategy.successPercentage
-                    if (strategy.successPercentage >= 75 && strategy.successPercentage >= bestFullPercentage + 10) {
+                    quickScores[strategy.command] = strategy.measuredPercentage
+                    if (strategy.measuredPercentage >= 75 && strategy.measuredPercentage >= bestFullPercentage + 10) {
                         decide(DecisionKind.Order, "Checking a strong quick-screen leader now",
-                            "${strategy.successPercentage}% quick; validating before the rest of the list")
+                            "${strategy.measuredPercentage}% quick; validating before the rest of the list")
                         validateFinalist(strategy, "early full validation")
-                        if (perfect) break
                     }
                 }
 
                 fun quickScores() = quickScores.toMap()
 
-                if (!perfect && getPreferences().getBoolean("byedpi_proxytest_adaptive", true)) {
+                val rechecks = strategies.filter {
+                    it.command in quickTested && it.command !in fullTested && it.measuredPercentage < 50
+                }.shuffled().take(8)
+                if (rechecks.isNotEmpty()) {
+                    mutableState.value = state.value.copy(phase = "quick", status = "Rechecking low quick-screen results")
+                    decide(DecisionKind.Order, "Rechecking ${rechecks.size} low quick-screen results",
+                        "Quick-screen false negatives are costlier than false positives: anything that recovers can still be fully validated")
+                    for (strategy in rechecks) {
+                        recheckQuick(strategy)
+                    }
+                }
+
+                if (getPreferences().getBoolean("byedpi_proxytest_adaptive", true)) {
                     mutableState.value = state.value.copy(phase = "adaptive", status = "Improving quick-screen winners")
                     var best = quickScores().values.maxOrNull() ?: 0
                     for (round in 1..2) {
@@ -346,7 +438,7 @@ class TestService : Service() {
                         val scores = quickScores()
                         var seeds = StrategyPlanner.seeds(scores, 2)
                         if (seeds.isEmpty()) {
-                            seeds = listOfNotNull(withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService).best(network.key) })
+                            seeds = listOfNotNull(withContext(Dispatchers.IO) { NetworkProfileUtils.load(this@TestService).best(network.key, corpusHash) })
                             if (seeds.isEmpty()) break
                             decide(DecisionKind.Seed, "Round $round: nothing worked in the screen", "Falling back to the saved best for ${network.label}")
                         } else {
@@ -368,9 +460,9 @@ class TestService : Service() {
                             decide(DecisionKind.Try, "Trying a variation of a $parent% strategy", "${StrategyMutator.describe(seed, command)}\n$command")
                             val strategy = StrategyResult(command = command, stage = "adaptive")
                             strategies.add(strategy)
-                            runStrategy(strategy, strategies.lastIndex, quickOptions)
+                            runStrategy(strategy, strategies.lastIndex, quickOptions, earlyDrop = false)
                             quickTested.add(command)
-                            val score = strategy.successPercentage
+                            val score = strategy.measuredPercentage
                             quickScores[command] = score
                             val verdict = when {
                                 score > best -> "improved best $best% -> $score%"
@@ -394,34 +486,50 @@ class TestService : Service() {
 
                 val ranked = strategies.filter { (quickScores[it.command] ?: 0) > 0 }
                     .sortedWith(compareByDescending<StrategyResult> { quickScores[it.command] ?: 0 }.thenByDescending { it.successCount })
-                val savedWinner = book.fullWinners(network.key).firstOrNull()
-                    ?.let { command -> strategies.firstOrNull { it.command == command } }
-                val promotions = (ranked + listOfNotNull(savedWinner))
+                val pinnedCommands = listOf(activeCommand, book.fullWinners(network.key, corpusHash).firstOrNull().orEmpty())
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                val pinned = pinnedCommands.mapNotNull { command -> strategies.firstOrNull { it.command == command } }
+                val promotions = (pinned + ranked)
                     .distinctBy { it.command }
                     .take(StrategyPlanner.promoteCount(commands.size))
                 if (promotions.isEmpty()) {
                     decide(DecisionKind.Stop, "No strategy passed the quick screen", "Full validation would only repeat zeroes on more sites")
-                } else if (!perfect) {
+                } else {
                     mutableState.value = state.value.copy(phase = "full", status = "Full validation of ${promotions.size} finalists")
                     decide(DecisionKind.Order, "Full validation: ${promotions.size} finalists",
-                        promotions.joinToString("\n") { "${quickScores[it.command] ?: it.successPercentage}% quick  ${it.command}" })
+                        promotions.joinToString("\n") { "${quickScores[it.command] ?: it.measuredPercentage}% quick  ${it.command}" })
                     for (strategy in promotions.filter { it.command !in fullTested }) {
                         validateFinalist(strategy, "full validation")
-                        if (perfect) break
                     }
+                }
+
+                val strongest = strategies.filter { it.command in fullTested }
+                    .maxByOrNull { it.measuredPercentage }
+                if (strongest != null && strongest.measuredPercentage >= HOLD_PERCENT) {
+                    decide(DecisionKind.Order, "Confirming the strongest strategy",
+                        "${strongest.measuredPercentage}% in the first full pass; measuring it once more")
+                    confirm(strongest)
+                    val validated = fullTested.mapNotNull { cmd -> strategies.firstOrNull { it.command == cmd } }
+                    bestFullPercentage = validated.maxOfOrNull { it.measuredPercentage } ?: 0
+                    mutableState.value = state.value.copy(
+                        bestCommand = validated.maxByOrNull { it.measuredPercentage }?.command,
+                        bestPercentage = bestFullPercentage,
+                    )
                 }
 
                 val fullSiteResults = strategies.filter { it.command in fullTested }
                     .map { strategy -> strategy.siteResults.associate { it.site to it.successCount } }
                 val deadNow = StrategyPlanner.deadSites(fullSiteResults)
+                    .filter { StrategyPlanner.priority(it) < 4 }
                 if (deadNow.isNotEmpty()) {
                     withContext(Dispatchers.IO) { NetworkProfileUtils.markDead(this@TestService, network, deadNow) }
                     decide(DecisionKind.Skip, "Ignoring ${deadNow.size} sites nothing could reach", deadNow.sorted().joinToString("\n"))
                 }
 
-                fun fullScores() = strategies.filter { it.command in fullTested }.associate { it.command to it.successPercentage }
+                fun fullScores() = strategies.filter { it.command in fullTested }.associate { it.command to it.measuredPercentage }
                 mutableState.value = state.value.copy(phase = "finished", status = "Finished")
-                decide(DecisionKind.Run, "Test finished", "Best result: ${fullScores().values.maxOrNull() ?: strategies.maxOfOrNull { it.successPercentage } ?: 0}%")
+                decide(DecisionKind.Run, "Test finished", "Best result: ${fullScores().values.maxOrNull() ?: strategies.maxOfOrNull { it.measuredPercentage } ?: 0}%")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -457,6 +565,26 @@ class TestService : Service() {
                         strategies = snapshot(strategies),
                         failed = failed,
                     ) else previous.copy(failed = failed)
+                    resumeMode?.let { mode ->
+                        try {
+                            val freshWinner = strategies.filter { it.command in fullTested && it.measuredPercentage > 0 }
+                                .sortedWith(compareByDescending<StrategyResult> { it.measuredPercentage }.thenBy { it.command.length }.thenBy { it.command })
+                                .firstOrNull()
+                            val activeResult = strategies.firstOrNull { it.command == activeCommand && it.command in fullTested }
+                            if (NetworkProfileUtils.applyMode(this@TestService) == ApplyMode.Auto && freshWinner != null && freshWinner.command != activeCommand) {
+                                val improvement = freshWinner.measuredPercentage - (activeResult?.measuredPercentage ?: 0)
+                                if (activeResult == null || improvement >= 5) {
+                                    decide(DecisionKind.Switch, "Applying the fresh test winner (${freshWinner.measuredPercentage}%)", freshWinner.command)
+                                    NetworkProfileUtils.apply(this@TestService, freshWinner.command)
+                                } else {
+                                    decide(DecisionKind.Skip, "Keeping the active strategy: the fresh winner is only $improvement points better", activeCommand)
+                                }
+                            }
+                            ServiceManager.start(this@TestService, mode)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed to restore the proxy service after testing", e)
+                        }
+                    }
                 }
             }
         }
@@ -469,9 +597,7 @@ class TestService : Service() {
         configuration: Configuration,
         settings: TestSettings,
         earlyDrop: Boolean,
-        validateStreaming: Boolean = false,
-        streamingProbes: MutableList<String> = mutableListOf(),
-        streamingProbeAttempts: AtomicInteger = AtomicInteger(0),
+        canaries: Set<String> = emptySet(),
     ): Boolean {
         return try {
             val current = startEngine(configuration)
@@ -486,21 +612,12 @@ class TestService : Service() {
                         "::", "[::]" -> "::1"
                         else -> configuration.host
                     }
-                    if (validateStreaming && streamingProbes.isEmpty() && streamingProbeAttempts.get() < 2) {
-                        streamingProbeAttempts.incrementAndGet()
-                        streamingProbes.addAll(withContext(Dispatchers.IO) {
-                            YouTubeMediaProbeUtils.discover(host, configuration.port, settings.requestTimeout.toInt() * 1000)
-                        })
-                    }
-                    val effectiveSettings = if (streamingProbes.isNotEmpty() && validateStreaming) {
-                        settings.copy(sites = streamingProbes + settings.sites)
-                    } else settings
-                    strategy.totalRequests = effectiveSettings.sites.size * effectiveSettings.requestsCount
+                    strategy.totalRequests = settings.sites.size * settings.requestsCount
                     SiteCheckUtils(host, configuration.port).checkSitesDetailedAsync(
-                        sites = effectiveSettings.sites,
-                        requestsCount = effectiveSettings.requestsCount,
+                        sites = settings.sites,
+                        requestsCount = settings.requestsCount,
                         requestTimeout = settings.requestTimeout,
-                        concurrentRequests = settings.requestLimit,
+                        concurrentRequests = settings.requestLimit.coerceIn(2, 12),
                         fullLog = true,
                         onSiteChecked = { probe ->
                             withContext(Dispatchers.Main.immediate) {
@@ -513,6 +630,7 @@ class TestService : Service() {
                                     probe.outcome.name,
                                     probe.latencyMs,
                                     probe.bytesRead,
+                                    canary = probe.site in canaries,
                                 ))
                                 publish(strategies)
                                 checked++
@@ -544,12 +662,74 @@ class TestService : Service() {
         }
     }
 
-    private suspend fun startEngine(configuration: Configuration): NativeEngine {
+
+    private suspend fun waitForPhysicalNetwork(timeoutMs: Long = 5_000): Boolean {
+        val manager = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000
+        while (System.nanoTime() < deadline) {
+            val capabilities = manager.activeNetwork?.let { manager.getNetworkCapabilities(it) }
+            if (capabilities != null &&
+                capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                return true
+            }
+            delay(200)
+        }
+        return false
+    }
+
+    private suspend fun startEngine(configuration: Configuration): NativeEngine = engineMutex.withLock {
         if (state.value.isStopping) throw CancellationException("Proxy test stopped")
+        engine?.let {
+            runCatching { it.stop() }
+            engine = null
+        }
         val current = NativeEngine(applicationContext, Mode.Proxy, foreground = false)
         engine = current
-        current.start(configuration)
-        return current
+        try {
+            current.start(configuration)
+            val connectHost = when (configuration.host) {
+                "0.0.0.0" -> "127.0.0.1"
+                "::", "[::]" -> "::1"
+                else -> configuration.host
+            }
+            if (!awaitSocks5Ready(connectHost, configuration.port)) {
+                throw IOException("Proxy socket did not become ready on $connectHost:${configuration.port}")
+            }
+        } catch (e: Exception) {
+            runCatching { current.stop() }
+            engine = null
+            throw e
+        }
+        current
+    }
+
+    private fun allocateLoopbackPort(): Int =
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+    private suspend fun awaitSocks5Ready(host: String, port: Int, timeoutMs: Long = 3_000): Boolean = withContext(Dispatchers.IO) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000
+        while (System.nanoTime() < deadline) {
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), 250)
+                    socket.soTimeout = 250
+                    socket.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+                    socket.getOutputStream().flush()
+                    val response = ByteArray(2)
+                    val first = socket.inputStream.read(response, 0, 1)
+                    val second = socket.inputStream.read(response, 1, 1)
+                    if (first == 1 && second == 1 && response[0].toInt() == 0x05 && response[1].toInt() == 0x00) {
+                        return@withContext true
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            delay(100)
+        }
+        false
     }
 
     private suspend fun stopEngine() = withContext(NonCancellable) {

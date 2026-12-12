@@ -84,4 +84,35 @@ class StrategyPlannerTest {
         assertEquals(setOf("a"), StrategyPlanner.deadSites(results))
         assertEquals(emptySet<String>(), StrategyPlanner.deadSites(results.take(4)))
     }
+
+    @Test
+    fun quickScreenCoversSeveralServices() {
+        val all = listOf(
+            "rr1---sn-example.googlevideo.com/generate_204",
+            "manifest.googlevideo.com",
+            "www.youtube.com/watch",
+            "i.ytimg.com",
+            "discord.com",
+            "cdn.discordapp.com",
+            "instagram.com",
+            "scontent.cdninstagram.com",
+            "x.com",
+            "web.telegram.org",
+            "rutracker.org",
+            "open-example.com",
+        )
+        val picked = StrategyPlanner.quickSites(all, open = setOf("open-example.com"), dead = emptySet())
+        assertTrue(picked.any { "googlevideo" in it })
+        assertTrue(picked.any { "discord" in it })
+        assertTrue(picked.any { "instagram" in it })
+        assertTrue(picked.any { "x.com" in it })
+        assertTrue(picked.any { "telegram" in it })
+        assertTrue("open-example.com" in picked)
+    }
+
+    @Test
+    fun deadSitesIgnoreSitesMissingFromSomeRuns() {
+        val results = List(5) { mapOf("tested" to 0) } + listOf(mapOf("tested" to 0, "missing" to 1))
+        assertEquals(setOf("tested"), StrategyPlanner.deadSites(results, minStrategies = 5))
+    }
 }

@@ -20,7 +20,8 @@ import io.github.romanvht.byedpi.utility.ClipboardUtils
 
 class StrategyResultAdapter(
     private val context: Context,
-    private val onApply: (String) -> Unit
+    private val onApply: (String) -> Unit,
+    private val isActive: (String) -> Boolean = { false },
 ) : RecyclerView.Adapter<StrategyResultAdapter.StrategyViewHolder>() {
 
     private var isTesting = false
@@ -65,12 +66,7 @@ class StrategyResultAdapter(
     override fun onBindViewHolder(holder: StrategyViewHolder, position: Int) {
         val strategy = strategies[position]
 
-        holder.stageTextView.text = when (strategy.stage) {
-            "quick" -> context.getString(R.string.test_stage_quick)
-            "adaptive" -> context.getString(R.string.test_stage_adaptive)
-            "full" -> context.getString(R.string.test_stage_full)
-            else -> context.getString(R.string.test_stage_queued)
-        }
+        holder.stageTextView.text = stageLabel(strategy)
         holder.commandTextView.text = strategy.command
         holder.noteTextView.text = strategy.note.orEmpty()
         holder.noteTextView.visibility = if (strategy.note.isNullOrBlank()) View.GONE else View.VISIBLE
@@ -123,12 +119,7 @@ class StrategyResultAdapter(
             super.onBindViewHolder(holder, position, payloads)
         } else {
             val strategy = strategies[position]
-            holder.stageTextView.text = when (strategy.stage) {
-                "quick" -> context.getString(R.string.test_stage_quick)
-                "adaptive" -> context.getString(R.string.test_stage_adaptive)
-                "full" -> context.getString(R.string.test_stage_full)
-                else -> context.getString(R.string.test_stage_queued)
-            }
+            holder.stageTextView.text = stageLabel(strategy)
             holder.noteTextView.text = strategy.note.orEmpty()
             holder.noteTextView.visibility = if (strategy.note.isNullOrBlank()) View.GONE else View.VISIBLE
 
@@ -166,6 +157,21 @@ class StrategyResultAdapter(
         return strategies.size
     }
 
+    private fun stageLabel(strategy: StrategyResult): String {
+        val stage = when (strategy.stage) {
+            "quick" -> context.getString(R.string.test_stage_quick)
+            "adaptive" -> context.getString(R.string.test_stage_adaptive)
+            "full" -> context.getString(R.string.test_stage_full)
+            else -> context.getString(R.string.test_stage_queued)
+        }
+        return if (isActive(strategy.command)) context.getString(R.string.test_stage_active, stage) else stage
+    }
+
+    @SuppressLint("NotifyDataSetChanged")
+    fun refreshActiveState() {
+        notifyDataSetChanged()
+    }
+
     fun updateStrategy(strategy: StrategyResult) {
         val position = strategies.indexOfFirst { it === strategy }
         if (position != -1) notifyItemChanged(position, "progress")
@@ -183,7 +189,7 @@ class StrategyResultAdapter(
         strategies.clear()
 
         val sorted = newStrategies.sortedWith(compareByDescending<StrategyResult> { it.isCompleted }
-            .thenByDescending { it.successPercentage }
+            .thenByDescending { it.measuredPercentage }
             .thenByDescending { it.successCount })
 
         strategies.addAll(sorted)

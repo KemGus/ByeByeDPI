@@ -12,9 +12,9 @@ import kotlin.random.Random
 object StrategyMutator {
     private val positional = Regex("""^-([sdoqr])(-?\d+)((?::\d+){0,2})((?:\+[a-z]+)?)$""")
     private val ttl = Regex("""^-t(\d+)$""")
-    private val fakeOffset = Regex("""^-f(-?\d+)$""")
-    // Only combinations that already appear in the bundled strategy list, so a variation stays a valid command.
-    private val flagVariants = listOf("+s", "+sm", "+se", "+h", "+hm", "+he")
+    private val fakeOffset = Regex("""^-f(-?\d+)((?:\+[a-z]+)?)$""")
+    private val tlsFlagVariants = listOf("+s", "+sm", "+se")
+    private val hostFlagVariants = listOf("+h", "+hm", "+he")
     private val swappable = listOf('s', 'd')
 
     fun candidates(seed: String, count: Int, random: Random, exclude: Set<String> = emptySet()): List<String> {
@@ -53,12 +53,19 @@ object StrategyMutator {
             val (kind, offset, repeat, flags) = match.destructured
             return when (random.nextInt(3)) {
                 0 -> "-$kind${shiftOffset(offset.toInt(), random)}$repeat$flags"
-                1 -> if (flags.isEmpty()) null else "-$kind$offset$repeat${pickOther(flagVariants, flags, random)}"
+                1 -> {
+                    val variants = when (flags) {
+                        in tlsFlagVariants -> tlsFlagVariants
+                        in hostFlagVariants -> hostFlagVariants
+                        else -> null
+                    }
+                    if (flags.isEmpty() || variants == null) null else "-$kind$offset$repeat${pickOther(variants, flags, random)}"
+                }
                 else -> if (kind[0] in swappable) "-${pickOther(swappable, kind[0], random)}$offset$repeat$flags" else null
             }
         }
-        ttl.matchEntire(token)?.let { return "-t${shift(it.groupValues[1].toInt(), random).coerceIn(1, 30)}" }
-        fakeOffset.matchEntire(token)?.let { return "-f${shiftOffset(it.groupValues[1].toInt(), random)}" }
+        ttl.matchEntire(token)?.let { return "-t${shift(it.groupValues[1].toInt(), random).coerceIn(2, 10)}" }
+        fakeOffset.matchEntire(token)?.let { return "-f${shiftOffset(it.groupValues[1].toInt(), random)}${it.groupValues[2]}" }
         return null
     }
 
